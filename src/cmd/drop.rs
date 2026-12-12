@@ -214,8 +214,9 @@ async fn poll_for_published_service(
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    fail_timeout(state, id, name, worker_pid).await?;
-    bail!("timed out waiting for the tunnel URL")
+    fail_timeout(state, id, name, worker_pid)
+        .await
+        .map(|()| unreachable!("fail_timeout always returns Err"))
 }
 
 #[allow(clippy::too_many_arguments)]

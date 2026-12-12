@@ -5297,15 +5297,23 @@ fn named_pidfile_without_registration_fails_start_and_rolls_back_remote_tunnel()
         "a pidfile alone must not announce a started service: {out_start}"
     );
     assert_dns_then_tunnel_deleted(&env);
-    let registry_after = fs::read_to_string(registry_path(env.dir.path())).unwrap_or_default();
-    assert!(
-        !registry_after.contains("ready-pidfile-die"),
-        "no service entry may be left behind: {registry_after}"
-    );
-    assert!(
-        !registry_after.contains("tid-123") && !registry_after.contains("\"tunnels\""),
-        "rollback must leave no ledger entry: {registry_after}"
-    );
+    match fs::read_to_string(registry_path(env.dir.path())) {
+        Ok(body) => {
+            assert!(
+                !body.contains("ready-pidfile-die"),
+                "no service entry may be left behind: {body}"
+            );
+            assert!(
+                !body.contains("tid-123") && !body.contains("\"tunnels\""),
+                "rollback must leave no ledger entry: {body}"
+            );
+        }
+        Err(e) => assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "the registry must be absent or readable, not corrupt: {e}"
+        ),
+    }
     assert!(
         !env.service_dir("ready-pidfile-die")
             .join("cloudflare-token")

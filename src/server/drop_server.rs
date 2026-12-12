@@ -638,6 +638,16 @@ mod tests {
         (tmp, store)
     }
 
+    fn leaves_no_temp_parts(root: &std::path::Path) -> bool {
+        std::fs::read_dir(root).expect("read dir").all(|entry| {
+            !entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .contains(".part-")
+        })
+    }
+
     #[test]
     fn generate_token_is_hex_unique_and_64_chars() {
         let a = generate_token().expect("generate");
@@ -1126,7 +1136,7 @@ mod tests {
             "the 400 must name the length rule: {body}"
         );
         assert!(
-            !store.root.join(&over).exists() && !store.temp_path(&over).exists(),
+            !store.root.join(&over).exists() && leaves_no_temp_parts(&store.root),
             "a rejected name must leave no file and no temp"
         );
 
@@ -1416,7 +1426,7 @@ mod tests {
             .expect("oneshot");
         assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
         assert!(
-            !store.root.join("over.bin").exists() && !store.temp_path("over.bin").exists(),
+            !store.root.join("over.bin").exists() && leaves_no_temp_parts(&store.root),
             "a 507 must leave no file and no temp"
         );
     }
@@ -1445,7 +1455,7 @@ mod tests {
             "the 409 must name the count rule, not a collision: {body}"
         );
         assert!(
-            !store.root.join("next.txt").exists() && !store.temp_path("next.txt").exists(),
+            !store.root.join("next.txt").exists() && leaves_no_temp_parts(&store.root),
             "a refused upload must leave no file and no temp"
         );
     }

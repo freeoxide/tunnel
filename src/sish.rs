@@ -42,7 +42,10 @@ pub fn build_args(profile: &ResolvedSish, local_port: u16) -> Result<Vec<String>
         validate_field(subdomain, "subdomain")?;
     }
     if let Some(identity_file) = profile.identity_file.as_deref() {
-        ensure!(!identity_file.is_empty(), "invalid sish identity_file");
+        ensure!(
+            !identity_file.trim().is_empty(),
+            "invalid sish identity_file"
+        );
         ensure!(
             !identity_file.starts_with('-'),
             "invalid sish identity_file"
@@ -331,6 +334,13 @@ mod tests {
         assert!(build_args(&p, 8080).is_err());
         let mut p = profile();
         p.identity_file = Some(String::new());
+        assert!(build_args(&p, 8080).is_err());
+    }
+
+    #[test]
+    fn build_args_rejects_a_whitespace_only_identity_file() {
+        let mut p = profile();
+        p.identity_file = Some("   ".to_string());
         assert!(build_args(&p, 8080).is_err());
     }
 }

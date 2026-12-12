@@ -420,7 +420,6 @@ pub struct TunnelSession {
     #[allow(dead_code)]
     pub ready_url: Option<String>,
     drain_tasks: Vec<tokio::task::JoinHandle<()>>,
-    watcher_tasks: Vec<tokio::task::JoinHandle<()>>,
     closing: Arc<AtomicBool>,
     cleanup_paths: Vec<PathBuf>,
 }
@@ -428,10 +427,6 @@ pub struct TunnelSession {
 impl TunnelSession {
     pub async fn shutdown(&mut self, signal_child: bool) {
         self.closing.store(true, Ordering::Release);
-        for task in self.watcher_tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
         if signal_child {
             cloudflared::shutdown(self.tunnel_pid, &mut self.child).await;
         }
@@ -615,6 +610,10 @@ pub fn resolve_backend(
                                 "frp profile '{profile}' in subdomain mode requires subdomain_host; set subdomain_host in the profile"
                             )
                         })?;
+                    ensure!(
+                        is_valid_hostname(subdomain_host),
+                        "subdomain_host '{subdomain_host}' is not a valid hostname"
+                    );
                     let constructed = format!("{label}.{subdomain_host}");
                     ensure!(
                         is_valid_hostname(&constructed),
@@ -675,11 +674,20 @@ pub fn resolve_backend(
 }
 
 pub fn resolve_from_service(svc: &Service, config: &Config) -> Result<ResolvedBackend> {
+    let subdomain = match svc.profile.as_deref() {
+        Some(profile) if svc.backend == TunnelBackendKind::Frp => {
+            match config.profiles.get(profile) {
+                Some(ProfileConfig::Frp(p)) if p.mode == FrpMode::CustomDomains => None,
+                _ => svc.subdomain.clone(),
+            }
+        }
+        _ => svc.subdomain.clone(),
+    };
     let args = BackendArgs {
         backend: Some(svc.backend),
         profile: svc.profile.clone(),
         hostname: svc.hostname.clone(),
-        subdomain: svc.subdomain.clone(),
+        subdomain,
     };
     let mut resolved = resolve_backend(&args, config, &svc.name, svc.id)?;
     if let ResolvedBackend::CloudflareNamed(named) = &mut resolved {
@@ -719,9 +727,6 @@ pub(crate) fn record_tunnel_pid(state: &StateDir, id: u64, tunnel_pid: Option<u3
         tracing::warn!(%e, id, tunnel_pid = pid, "failed to record tunnel pid");
     }
 }
-
-const PIDFILE_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
-const PIDFILE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn announce(url: &str, sink: &DrainSink) {
     match sink {
@@ -815,47 +820,6 @@ async fn drain_stream<R>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn watch_pidfile(
-    pidfile: PathBuf,
-    state: StateDir,
-    spec: TunnelSpec,
-    found: Arc<AtomicBool>,
-    closing: Arc<AtomicBool>,
-    sink: DrainSink,
-    ready_url: String,
-    tunnel_pid: Option<u32>,
-    fallback_delay: std::time::Duration,
-    is_child_alive: Arc<dyn Fn() -> bool + Send + Sync>,
-) {
-    let deadline = tokio::time::Instant::now() + fallback_delay;
-    loop {
-        if closing.load(Ordering::Acquire) || found.load(Ordering::Acquire) || !is_child_alive() {
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline
-            && let Ok(text) = tokio::fs::read_to_string(&pidfile).await
-            && let Ok(pid) = text.trim().parse::<u32>()
-            && (tunnel_pid.is_none() || tunnel_pid == Some(pid))
-            && is_child_alive()
-        {
-            publish_once(
-                &state,
-                &spec,
-                &found,
-                &closing,
-                &sink,
-                ready_url.clone(),
-                tunnel_pid.or(Some(pid)),
-            );
-            if found.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        tokio::time::sleep(PIDFILE_POLL_INTERVAL).await;
-    }
-}
-
 pub async fn spawn_and_drain(
     state: &StateDir,
     backend: &ResolvedBackend,
@@ -881,7 +845,6 @@ pub async fn spawn_and_drain(
     let found = Arc::new(AtomicBool::new(false));
     let closing = Arc::new(AtomicBool::new(false));
     let mut drain_tasks = Vec::new();
-    let mut watcher_tasks = Vec::new();
     if let Some(out) = child.stdout.take() {
         drain_tasks.push(tokio::spawn(drain_stream(
             BufReader::new(out),
@@ -909,23 +872,9 @@ pub async fn spawn_and_drain(
         )));
     }
 
-    let fallback_url = prepared.ready_url.clone().or_else(|| backend.public_url());
-    if let Some(pidfile) = &prepared.pidfile {
-        if let Some(ready_url) = &fallback_url {
-            watcher_tasks.push(tokio::spawn(watch_pidfile(
-                pidfile.clone(),
-                state.clone(),
-                spec.clone(),
-                found.clone(),
-                closing.clone(),
-                sink.clone(),
-                ready_url.clone(),
-                tunnel_pid,
-                PIDFILE_FALLBACK_DELAY,
-                Arc::new(move || tunnel_pid.is_none_or(crate::proc::process_exists)),
-            )));
-        }
-    } else if let Some(ready_url) = &prepared.ready_url {
+    if prepared.pidfile.is_none()
+        && let Some(ready_url) = &prepared.ready_url
+    {
         publish_once(
             state,
             spec,
@@ -942,7 +891,6 @@ pub async fn spawn_and_drain(
         tunnel_pid,
         ready_url: prepared.ready_url,
         drain_tasks,
-        watcher_tasks,
         closing,
         cleanup_paths: prepared.cleanup_paths,
     })
@@ -1137,46 +1085,24 @@ mod tests {
         Arc::new(Mutex::new(log))
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn pidfile_presence_alone_does_not_publish_until_registered_line() {
-        assert!(
-            PIDFILE_FALLBACK_DELAY >= std::time::Duration::from_secs(20),
-            "pidfile fallback must wait at least twenty seconds"
-        );
         let (tmp, state) = readiness_state();
         let spec = readiness_spec(&state);
         let log_writer = readiness_log_writer(&state).await;
         let pidfile = tmp.path().join("cloudflared.pid");
         std::fs::write(&pidfile, "4242\n").expect("write pidfile");
-        let found = Arc::new(AtomicBool::new(false));
-        let closing = Arc::new(AtomicBool::new(false));
-        let alive = Arc::new(AtomicBool::new(true));
-        let alive_for_watcher = alive.clone();
-        let mut watcher = tokio::spawn(watch_pidfile(
-            pidfile,
-            state.clone(),
-            spec.clone(),
-            found.clone(),
-            closing.clone(),
-            DrainSink::LogOnly,
-            "https://app.example.com".to_string(),
-            Some(4242),
-            PIDFILE_FALLBACK_DELAY,
-            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
-        ));
-        tokio::time::advance(std::time::Duration::from_secs(5)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
         assert!(
-            !found.load(Ordering::Acquire),
-            "pidfile presence alone must not latch publish"
+            pidfile.exists(),
+            "the pidfile is present before registration"
         );
         assert_eq!(
             published_url(&state),
             None,
             "pidfile presence alone must not publish a URL"
         );
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
         drain_stream(
             BufReader::new(std::io::Cursor::new(
                 b"INF Registered tunnel connection connIndex=0\nINF Registered tunnel connection connIndex=1\n".to_vec(),
@@ -1199,11 +1125,6 @@ mod tests {
             published_url(&state).as_deref(),
             Some("https://app.example.com")
         );
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut watcher).await;
-        assert!(
-            stopped.is_ok(),
-            "watcher must stop once the URL is published"
-        );
         assert!(
             !publish_once(
                 &state,
@@ -1221,100 +1142,6 @@ mod tests {
             Some("https://app.example.com"),
             "the Registered line publishes exactly once"
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pidfile_fallback_fires_only_after_the_delay_while_child_alive() {
-        let (tmp, state) = readiness_state();
-        let spec = readiness_spec(&state);
-        let pidfile = tmp.path().join("cloudflared.pid");
-        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
-        let found = Arc::new(AtomicBool::new(false));
-        let closing = Arc::new(AtomicBool::new(false));
-        let alive = Arc::new(AtomicBool::new(true));
-        let alive_for_watcher = alive.clone();
-        let watcher = tokio::spawn(watch_pidfile(
-            pidfile,
-            state.clone(),
-            spec.clone(),
-            found.clone(),
-            closing.clone(),
-            DrainSink::LogOnly,
-            "https://app.example.com".to_string(),
-            Some(4242),
-            PIDFILE_FALLBACK_DELAY,
-            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
-        ));
-        tokio::time::advance(PIDFILE_FALLBACK_DELAY - std::time::Duration::from_secs(1)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            published_url(&state),
-            None,
-            "fallback must not fire before its delay elapses"
-        );
-        assert!(!watcher.is_finished(), "watcher must keep watching");
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        let _ = watcher.await;
-        assert_eq!(
-            published_url(&state).as_deref(),
-            Some("https://app.example.com")
-        );
-        assert!(found.load(Ordering::Acquire));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn watcher_stops_on_child_exit_and_on_closing_without_publishing() {
-        let (tmp, state) = readiness_state();
-        let spec = readiness_spec(&state);
-        let pidfile = tmp.path().join("cloudflared.pid");
-        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
-        let found = Arc::new(AtomicBool::new(false));
-        let closing = Arc::new(AtomicBool::new(false));
-        let alive = Arc::new(AtomicBool::new(true));
-        let alive_for_watcher = alive.clone();
-        let mut watcher = tokio::spawn(watch_pidfile(
-            pidfile.clone(),
-            state.clone(),
-            spec.clone(),
-            found.clone(),
-            closing.clone(),
-            DrainSink::LogOnly,
-            "https://app.example.com".to_string(),
-            Some(4242),
-            PIDFILE_FALLBACK_DELAY,
-            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
-        ));
-        alive.store(false, Ordering::Release);
-        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut watcher).await;
-        assert!(stopped.is_ok(), "watcher must stop when the child exits");
-        tokio::time::advance(PIDFILE_FALLBACK_DELAY + std::time::Duration::from_secs(10)).await;
-        assert_eq!(
-            published_url(&state),
-            None,
-            "an exited child must not publish via the fallback"
-        );
-        let closing_watcher = Arc::new(AtomicBool::new(true));
-        let alive_again = Arc::new(AtomicBool::new(true));
-        let alive_for_second = alive_again.clone();
-        let mut second = tokio::spawn(watch_pidfile(
-            pidfile,
-            state.clone(),
-            spec,
-            found.clone(),
-            closing_watcher,
-            DrainSink::LogOnly,
-            "https://app.example.com".to_string(),
-            Some(4242),
-            PIDFILE_FALLBACK_DELAY,
-            Arc::new(move || alive_for_second.load(Ordering::Acquire)),
-        ));
-        let stopped_second =
-            tokio::time::timeout(std::time::Duration::from_secs(5), &mut second).await;
-        assert!(stopped_second.is_ok(), "watcher must stop on closing");
-        assert!(!found.load(Ordering::Acquire));
-        assert_eq!(published_url(&state), None);
     }
 
     #[tokio::test]
@@ -1650,6 +1477,20 @@ mod tests {
             }),
         );
         profiles.insert(
+            "frd-sub-single-label".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps".to_string()),
+                hostname: None,
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
             "frd-sub-profile-host".to_string(),
             ProfileConfig::Frp(crate::config::FrpProfile {
                 server_addr: "frp.example.com".to_string(),
@@ -1781,6 +1622,22 @@ mod tests {
         let err = resolve_backend(&args, &cfg, "site", 1)
             .expect_err("subdomain mode without subdomain_host must fail at resolution");
         assert!(err.to_string().contains("subdomain_host"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_single_label_subdomain_host() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-single-label".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a single-label subdomain_host must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("subdomain_host"), "{err}");
+        assert!(message.contains("not a valid hostname"), "{err}");
     }
 
     #[test]
@@ -1974,5 +1831,21 @@ mod tests {
         let resolved = resolve_from_service(&svc, &cfg).expect("recorded sish service");
         assert_eq!(resolved.hostname(), Some("api.t.example.com"));
         assert_eq!(resolved.subdomain(), Some("api"));
+    }
+
+    #[test]
+    fn resolve_from_service_drops_a_legacy_custom_domains_subdomain() {
+        let cfg = frp_config();
+        let mut svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        svc.subdomain = Some("legacy".to_string());
+        let resolved = resolve_from_service(&svc, &cfg)
+            .expect("a legacy custom-domains row must still re-resolve");
+        assert_eq!(resolved.hostname(), Some("app.example.com"));
+        assert_eq!(resolved.subdomain(), None);
     }
 }
