@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 use crate::backend::{DrainSink, TunnelSpec};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::cloudflared;
 use crate::cmd::start::{SERVER_SHUTDOWN_TIMEOUT, is_sensitive_dir, resolve_dir};
 use crate::error::Result;
@@ -567,7 +567,7 @@ async fn await_entry(state: &StateDir, id: u64, deadline: std::time::Instant) ->
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn teardown_on_exit(
     exit_reason: ReaderExit,
     tunnel_pid: Option<u32>,

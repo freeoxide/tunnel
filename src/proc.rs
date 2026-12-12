@@ -642,11 +642,11 @@ mod command_child_tests {
     }
 
     fn probe_alive(pid: u32) -> bool {
-        if kill(Pid::from_raw(pid as i32), None).is_err() {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         {
+            if kill(Pid::from_raw(pid as i32), None).is_err() {
+                return false;
+            }
             // /proc/<pid>/stat is "pid (comm) state ..." and comm may contain
             // spaces and parens, so parse from after the LAST ')'.
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -655,8 +655,12 @@ mod command_child_tests {
             {
                 return state != 'Z';
             }
+            true
         }
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            kill(Pid::from_raw(pid as i32), None).is_ok()
+        }
     }
 
     #[tokio::test]
@@ -879,19 +883,23 @@ mod tests {
     }
 
     fn probe_alive(pid: u32) -> bool {
-        if kill(Pid::from_raw(pid as i32), None).is_err() {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         {
+            if kill(Pid::from_raw(pid as i32), None).is_err() {
+                return false;
+            }
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 && let Some(close) = stat.rfind(')')
                 && let Some(state) = stat[close + 1..].trim().chars().next()
             {
                 return state != 'Z';
             }
+            true
         }
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            kill(Pid::from_raw(pid as i32), None).is_ok()
+        }
     }
 
     struct GroupDecoy {
