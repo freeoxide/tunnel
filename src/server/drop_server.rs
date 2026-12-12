@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -176,7 +177,10 @@ pub(crate) struct DropStore {
     total_cap: u64,
     file_cap: u64,
     used: Mutex<Usage>,
+    temp_counter: AtomicU64,
 }
+
+static STORE_TEMP_SEED: AtomicU64 = AtomicU64::new(0);
 
 impl DropStore {
     /// Open (not create) the canonicalised root (the confinement base must
@@ -211,6 +215,7 @@ impl DropStore {
         let root = std::fs::canonicalize(root)?;
         let used = measure_dir(&root);
         let max_upload = usize::try_from(max_upload).unwrap_or(usize::MAX);
+        let temp_seed = STORE_TEMP_SEED.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Self {
             root,
             token,
@@ -218,25 +223,15 @@ impl DropStore {
             total_cap,
             file_cap,
             used: Mutex::new(used),
+            temp_counter: AtomicU64::new(temp_seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
         }))
     }
 
     fn temp_path(&self, name: &str) -> PathBuf {
-        let tag = token_tag(&self.token);
-        self.root.join(format!(".{name}.part-{tag}"))
+        let n = self.temp_counter.fetch_add(1, Ordering::Relaxed);
+        let mixed = n ^ u64::from(std::process::id()).wrapping_mul(0x2545_F491_4F6C_DD1D);
+        self.root.join(format!(".{name}.part-{:08x}", mixed as u32))
     }
-}
-
-fn token_tag(token: &str) -> &str {
-    let end = token.len().min(8);
-    if token.is_char_boundary(end) {
-        return &token[..end];
-    }
-    let mut end = end;
-    while end > 0 && !token.is_char_boundary(end) {
-        end -= 1;
-    }
-    &token[..end]
 }
 
 fn measure_dir(root: &Path) -> Usage {
@@ -703,22 +698,140 @@ mod tests {
         );
     }
 
-    #[test]
-    fn token_tag_cuts_at_char_boundaries_and_stays_within_eight_bytes() {
-        assert_eq!(token_tag("tok-abc123"), "tok-abc1", "ASCII: first 8 bytes");
-        assert_eq!(token_tag("ab"), "ab", "short tokens are used whole");
-        assert_eq!(token_tag(""), "", "an empty token yields an empty tag");
-        assert_eq!(token_tag("日本語テスト"), "日本");
-        assert_eq!(token_tag("😀😀😀"), "😀😀");
-        for token in ["aé🎉b", "🎉", "🎉🎉🎉🎉🎉", "日本", "x"] {
-            let tag = token_tag(token);
-            assert!(token.starts_with(tag), "prefix of {token:?}");
-            assert!(
-                token.is_char_boundary(tag.len()),
-                "boundary cut of {token:?}"
-            );
-            assert!(tag.len() <= 8, "≤ 8 bytes for {token:?}");
+    #[tokio::test]
+    async fn upload_with_a_slash_containing_token_succeeds_without_leaking_into_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let token = "ab/cd+ef=123456";
+        let store = DropStore::open(tmp.path(), token.to_string(), 1024, MAX_TOTAL_STORE)
+            .expect("open store");
+        let resp = router(store.clone())
+            .oneshot(req(
+                "POST",
+                "/payload.txt",
+                &[("authorization", &format!("Bearer {token}"))],
+                b"payload",
+            ))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            std::fs::read(store.root.join("payload.txt")).expect("read back"),
+            b"payload".to_vec()
+        );
+
+        let mut names: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(&store.root).expect("read dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.contains(token), "token leaked into {name}");
+            assert!(!name.contains("ab/cd+ef"), "token tag leaked into {name}");
+            names.push(name);
         }
+        assert_eq!(names, ["payload.txt"]);
+
+        let temp_name = store
+            .temp_path("payload.txt")
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            temp_name.starts_with('.'),
+            "temp must be a dotfile: {temp_name}"
+        );
+        assert!(!temp_name.contains(token), "token leaked into {temp_name}");
+        assert!(
+            !temp_name.contains("ab/cd+ef"),
+            "token tag leaked into {temp_name}"
+        );
+        let suffix = temp_name.rsplit('-').next().expect("part suffix");
+        assert_eq!(suffix.len(), 8, "suffix stays eight chars: {temp_name}");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "suffix must carry no token bytes: {temp_name}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_to_the_same_name_use_distinct_temps_and_one_wins() {
+        let (_tmp, store) = test_store(MAX_TOTAL_STORE);
+        let first = store.temp_path("shared.txt");
+        let second = store.temp_path("shared.txt");
+        assert_ne!(first, second, "each in-flight upload needs its own temp");
+
+        let app = router(store.clone());
+        let (a, b) = tokio::join!(
+            app.clone()
+                .oneshot(req("POST", "/shared.txt?token=tok-abc123", &[], b"from-a",)),
+            app.clone()
+                .oneshot(req("POST", "/shared.txt?token=tok-abc123", &[], b"from-b",)),
+        );
+        let a = a.expect("oneshot a");
+        let b = b.expect("oneshot b");
+        let mut codes = [a.status().as_u16(), b.status().as_u16()];
+        codes.sort_unstable();
+        assert_eq!(
+            codes,
+            [StatusCode::CREATED.as_u16(), StatusCode::CONFLICT.as_u16()],
+            "one upload wins, the other conflicts — neither may 500 or clobber"
+        );
+
+        let stored = std::fs::read(store.root.join("shared.txt")).expect("read back");
+        assert!(
+            stored == b"from-a" || stored == b"from-b",
+            "exactly one intact winner: {stored:?}"
+        );
+        for entry in std::fs::read_dir(&store.root).expect("read dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.contains(".part-"), "no temp may survive: {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_token_never_appears_in_any_generated_filename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = DropStore::open(tmp.path(), "tok".to_string(), 1024, MAX_TOTAL_STORE)
+            .expect("open store");
+        let resp = router(store.clone())
+            .oneshot(req(
+                "POST",
+                "/data.bin",
+                &[("authorization", "Bearer tok")],
+                b"x",
+            ))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        for entry in std::fs::read_dir(&store.root).expect("read dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.contains("tok"), "short token leaked into {name}");
+        }
+        let temp_name = store
+            .temp_path("data.bin")
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            temp_name.contains(".part-"),
+            "temp must keep the part marker: {temp_name}"
+        );
+        assert!(
+            !temp_name.contains("tok"),
+            "short token leaked into {temp_name}"
+        );
     }
 
     #[test]
@@ -1114,22 +1227,40 @@ mod tests {
     }
 
     #[test]
-    fn temp_names_are_scoped_per_service_token() {
+    fn temp_names_are_unique_per_call_and_per_store() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let a = DropStore::open(tmp.path(), "token-aaaa".to_string(), 1024, MAX_TOTAL_STORE)
-            .expect("open a");
-        let b = DropStore::open(tmp.path(), "token-bbbb".to_string(), 1024, MAX_TOTAL_STORE)
-            .expect("open b");
+        let a = DropStore::open(
+            tmp.path(),
+            "shared-token".to_string(),
+            1024,
+            MAX_TOTAL_STORE,
+        )
+        .expect("open a");
+        let b = DropStore::open(
+            tmp.path(),
+            "shared-token".to_string(),
+            1024,
+            MAX_TOTAL_STORE,
+        )
+        .expect("open b");
         let a_tmp = a.temp_path("x.txt");
         let b_tmp = b.temp_path("x.txt");
-        assert_ne!(a_tmp, b_tmp, "different tokens must give different temps");
-        assert_eq!(a.temp_path("x.txt"), a_tmp, "same token, same temp path");
+        assert_ne!(a_tmp, b_tmp, "two stores must not share a temp path");
+        assert_ne!(
+            a.temp_path("x.txt"),
+            a_tmp,
+            "every call must mint a fresh temp"
+        );
         let name = a_tmp
             .file_name()
             .expect("file name")
             .to_string_lossy()
             .into_owned();
         assert!(name.starts_with('.'), "temp must be a dotfile: {name}");
+        assert!(
+            name.contains(".part-"),
+            "temp must keep the part marker: {name}"
+        );
     }
 
     #[tokio::test]
@@ -1451,6 +1582,33 @@ mod tests {
                 resp.status(),
                 StatusCode::NOT_FOUND,
                 "symlink escape must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backslash_paths_are_refused_on_the_get_side() {
+        let (_tmp, store) = test_store(MAX_TOTAL_STORE);
+        std::fs::create_dir_all(store.root.join("sub").join(".git")).expect("mkdir");
+        std::fs::write(store.root.join("sub").join(".env"), "SECRET=1").expect("plant dotfile");
+        std::fs::write(
+            store.root.join("sub").join(".git").join("config"),
+            "GITSECRET",
+        )
+        .expect("plant config");
+
+        let app = router(store);
+        for uri in ["/sub%5C.env", "/sub%5C.git%5Cconfig", "/..%5Cetc%5Cpasswd"] {
+            let resp = app
+                .clone()
+                .oneshot(req("GET", uri, &[], b""))
+                .await
+                .expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            let body = String::from_utf8_lossy(&body_of(resp).await).into_owned();
+            assert!(
+                !body.contains("SECRET") && !body.contains("GITSECRET"),
+                "{uri} must not serve dotfile contents: {body}"
             );
         }
     }
