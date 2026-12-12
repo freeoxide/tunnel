@@ -82,27 +82,36 @@ pub async fn run(target: String) -> Result<()> {
         }
     }
     if service.backend == TunnelBackendKind::CloudflareNamed {
-        let tunnel_id = service.cf_tunnel_id.clone().unwrap_or_else(|| {
-            Registry::load(&state)
-                .ok()
-                .and_then(|reg| {
-                    reg.tunnels
+        let tunnel_id = service
+            .cf_tunnel_id
+            .clone()
+            .filter(|tunnel_id| !tunnel_id.is_empty())
+            .or_else(|| {
+                Registry::load(&state).ok().and_then(|reg| {
+                    let mut by_name = reg
+                        .tunnels
                         .iter()
-                        .find(|tunnel| tunnel.name == service.name)
-                        .map(|tunnel| tunnel.cf_tunnel_id.clone())
+                        .filter(|tunnel| tunnel.name == service.name);
+                    match (by_name.next(), by_name.next()) {
+                        (Some(row), None) => {
+                            Some(row.cf_tunnel_id.clone()).filter(|id| !id.is_empty())
+                        }
+                        _ => None,
+                    }
                 })
-                .unwrap_or_default()
-        });
-        if tunnel_id.is_empty() {
-            println!(
-                "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
-                service.name
-            );
-        } else {
-            println!(
-                "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {}' to remove it.",
-                service.name
-            );
+            });
+        match tunnel_id {
+            Some(tunnel_id) => {
+                println!(
+                    "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {tunnel_id}' to remove it."
+                );
+            }
+            None => {
+                println!(
+                    "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
+                    service.name
+                );
+            }
         }
     }
     Ok(())

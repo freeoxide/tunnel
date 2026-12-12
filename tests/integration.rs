@@ -4134,26 +4134,47 @@ fn cf_err_body(message: &str) -> String {
     )
 }
 
+fn cfboot_tunnel_suffix(path: &str, tail: &str) -> Option<u32> {
+    let rest = path.strip_prefix("/client/v4/accounts/acc1/cfd_tunnel/")?;
+    let id = rest.strip_suffix(tail)?;
+    id.strip_prefix("tid-")?.parse().ok()
+}
+
+fn cfboot_dns_suffix(path: &str) -> Option<u32> {
+    path.strip_prefix("/client/v4/zones/zone1/dns_records/dns-")?
+        .parse()
+        .ok()
+}
+
 fn cf_mock_response(
     method: &str,
     path: &str,
     fail_tunnel_delete: bool,
+    cfboot_create_count: &std::sync::atomic::AtomicU32,
+    cfboot_last_suffix: &std::sync::atomic::AtomicU32,
 ) -> (u16, &'static str, String) {
     if method == "POST" && path == "/client/v4/accounts/acc1/cfd_tunnel" {
+        let suffix = 123 + cfboot_create_count.fetch_add(1, Ordering::SeqCst);
+        cfboot_last_suffix.store(suffix, Ordering::SeqCst);
         (
             200,
             "OK",
-            cf_ok_body("{\"id\":\"tid-123\",\"token\":\"tunnel-token-xyz\"}"),
+            cf_ok_body(&format!(
+                "{{\"id\":\"tid-{suffix}\",\"token\":\"tunnel-token-xyz\"}}"
+            )),
         )
-    } else if method == "PUT"
-        && path == "/client/v4/accounts/acc1/cfd_tunnel/tid-123/configurations"
-    {
+    } else if method == "PUT" && cfboot_tunnel_suffix(path, "/configurations").is_some() {
         (200, "OK", cf_ok_body("{}"))
     } else if method == "POST" && path == "/client/v4/zones/zone1/dns_records" {
-        (200, "OK", cf_ok_body("{\"id\":\"dns-123\"}"))
-    } else if method == "DELETE" && path == "/client/v4/zones/zone1/dns_records/dns-123" {
+        let suffix = cfboot_last_suffix.load(Ordering::SeqCst);
+        (
+            200,
+            "OK",
+            cf_ok_body(&format!("{{\"id\":\"dns-{suffix}\"}}")),
+        )
+    } else if method == "DELETE" && cfboot_dns_suffix(path).is_some() {
         (200, "OK", cf_ok_body("{}"))
-    } else if method == "DELETE" && path == "/client/v4/accounts/acc1/cfd_tunnel/tid-123" {
+    } else if method == "DELETE" && cfboot_tunnel_suffix(path, "").is_some() {
         if fail_tunnel_delete {
             (
                 500,
@@ -4172,6 +4193,8 @@ fn handle_cf_connection(
     stream: TcpStream,
     requests: Arc<Mutex<Vec<RecordedCfRequest>>>,
     fail_tunnel_delete: Arc<AtomicBool>,
+    cfboot_create_count: Arc<std::sync::atomic::AtomicU32>,
+    cfboot_last_suffix: Arc<std::sync::atomic::AtomicU32>,
 ) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -4220,8 +4243,13 @@ fn handle_cf_connection(
         authorization,
         body,
     });
-    let (status, reason, response_body) =
-        cf_mock_response(&method, &path, fail_tunnel_delete.load(Ordering::SeqCst));
+    let (status, reason, response_body) = cf_mock_response(
+        &method,
+        &path,
+        fail_tunnel_delete.load(Ordering::SeqCst),
+        &cfboot_create_count,
+        &cfboot_last_suffix,
+    );
     let _ = write!(
         writer,
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -4239,9 +4267,13 @@ fn start_mock_cloudflare() -> MockCloudflare {
     let port = listener.local_addr().expect("mock local addr").port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let fail_tunnel_delete = Arc::new(AtomicBool::new(false));
+    let cfboot_create_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let cfboot_last_suffix = Arc::new(std::sync::atomic::AtomicU32::new(123));
     let shutdown = Arc::new(AtomicBool::new(false));
     let thread_requests = requests.clone();
     let thread_fail = fail_tunnel_delete.clone();
+    let thread_cfboot_create_count = cfboot_create_count.clone();
+    let thread_cfboot_last_suffix = cfboot_last_suffix.clone();
     let thread_shutdown = shutdown.clone();
     let handle = std::thread::spawn(move || {
         loop {
@@ -4249,9 +4281,13 @@ fn start_mock_cloudflare() -> MockCloudflare {
                 break;
             }
             match listener.accept() {
-                Ok((stream, _)) => {
-                    handle_cf_connection(stream, thread_requests.clone(), thread_fail.clone())
-                }
+                Ok((stream, _)) => handle_cf_connection(
+                    stream,
+                    thread_requests.clone(),
+                    thread_fail.clone(),
+                    thread_cfboot_create_count.clone(),
+                    thread_cfboot_last_suffix.clone(),
+                ),
                 Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -4477,7 +4513,7 @@ fn named_background_start_bootstraps_and_kill_keeps_the_remote_tunnel() {
     assert!(ok_kill, "`ft kill` failed: {out_kill}");
     assert!(
         out_kill.contains(
-            "Note: remote Cloudflare tunnel tid-123 kept; run 'ft tunnel delete named-svc' to remove it."
+            "Note: remote Cloudflare tunnel tid-123 kept; run 'ft tunnel delete tid-123' to remove it."
         ),
         "kill must print the remote-kept note: {out_kill}"
     );
@@ -4504,6 +4540,204 @@ fn named_background_start_bootstraps_and_kill_keeps_the_remote_tunnel() {
     assert!(
         token_path.exists(),
         "kill must keep the cloudflare token file for a later tunnel delete"
+    );
+}
+
+#[test]
+fn named_worker_death_failed_rollback_keeps_ledger_then_delete_by_id_removes_it() {
+    let env = named_test_env();
+    let bin_dir = env.dir.path().join("bin");
+    install_fake_cloudflared(
+        &bin_dir,
+        "#!/bin/sh\necho fake named cloudflared failed\nexit 1\n",
+    );
+    env.mock.set_fail_tunnel_delete(true);
+    let (ok_start, out_start) = start_named_test_service(&env, "rollback-keep-svc");
+    assert!(
+        !ok_start,
+        "a dying named tunnel must fail the start: {out_start}"
+    );
+    assert!(
+        out_start.contains("tid-123") && out_start.contains("ft tunnel delete tid-123"),
+        "a failed rollback must print the delete-by-id note: {out_start}"
+    );
+    let registry_after = fs::read_to_string(registry_path(env.dir.path())).unwrap_or_default();
+    assert!(
+        registry_after.contains("\"tunnels\"")
+            && registry_after.contains("\"cf_tunnel_id\":\"tid-123\""),
+        "a failed rollback must keep the ledger row: {registry_after}"
+    );
+    assert!(
+        !env.service_dir("rollback-keep-svc")
+            .join("cloudflare-token")
+            .exists(),
+        "failed-rollback cleanup must remove the token file"
+    );
+    env.mock.set_fail_tunnel_delete(false);
+    let (ok_delete, out_delete) = run_tunnel_delete(&env, "tid-123");
+    assert!(
+        ok_delete,
+        "delete by tunnel id after a failed rollback must succeed: {out_delete}"
+    );
+    let recorded = env.mock.requests();
+    let dns_pos = recorded.iter().rposition(|request| {
+        request.method == "DELETE" && request.path == "/client/v4/zones/zone1/dns_records/dns-123"
+    });
+    let tunnel_pos = recorded.iter().rposition(|request| {
+        request.method == "DELETE" && request.path == "/client/v4/accounts/acc1/cfd_tunnel/tid-123"
+    });
+    assert!(
+        dns_pos.is_some_and(|dns| tunnel_pos.is_some_and(|tunnel| dns < tunnel)),
+        "delete by id must remove DNS before the tunnel: {:?}",
+        recorded
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect::<Vec<_>>()
+    );
+    let registry_after_delete =
+        fs::read_to_string(registry_path(env.dir.path())).unwrap_or_default();
+    assert!(
+        !registry_after_delete.contains("tid-123"),
+        "delete by id must drop the ledger row: {registry_after_delete}"
+    );
+}
+
+#[test]
+fn named_same_name_second_tunnel_keeps_both_rows_and_name_delete_refuses() {
+    let env = named_test_env();
+    fs::write(
+        PathBuf::from(&env.config_arg),
+        format!(
+            "[profiles.work]\nkind = \"cloudflare-named\"\naccount_id = \"acc1\"\nzone_id = \"zone1\"\nhostname = \"a.example.com\"\napi_token_env = \"FT_CLOUDFLARE_TOKEN\"\napi_base_url = \"http://127.0.0.1:{}/client/v4\"\n",
+            env.mock.port
+        ),
+    )
+    .unwrap();
+    let (ok_first, out_first) = start_named_test_service(&env, "app");
+    assert!(ok_first, "first app start must succeed: {out_first}");
+    assert!(
+        out_first.contains("Public:  https://a.example.com"),
+        "first start must announce a.example.com: {out_first}"
+    );
+    let token_path = env.service_dir("app").join("cloudflare-token");
+    let (ok_kill, out_kill) = run_ft(env.dir.path(), &["kill", "app"]);
+    assert!(ok_kill, "kill app must succeed: {out_kill}");
+    assert!(
+        out_kill.contains("ft tunnel delete tid-123"),
+        "kill must print the delete command by tunnel id: {out_kill}"
+    );
+    assert!(token_path.exists(), "kill must keep the token file");
+    fs::write(
+        PathBuf::from(&env.config_arg),
+        format!(
+            "[profiles.work]\nkind = \"cloudflare-named\"\naccount_id = \"acc1\"\nzone_id = \"zone1\"\nhostname = \"b.example.com\"\napi_token_env = \"FT_CLOUDFLARE_TOKEN\"\napi_base_url = \"http://127.0.0.1:{}/client/v4\"\n",
+            env.mock.port
+        ),
+    )
+    .unwrap();
+    let (ok_second, out_second) = start_named_test_service(&env, "app");
+    assert!(
+        ok_second,
+        "second app start on b.example.com must succeed: {out_second}"
+    );
+    assert!(
+        out_second.contains("Public:  https://b.example.com"),
+        "second start must announce b.example.com: {out_second}"
+    );
+    let registry_at_second = fs::read_to_string(registry_path(env.dir.path())).unwrap();
+    assert!(
+        registry_at_second.contains("\"cf_tunnel_id\":\"tid-123\"")
+            && registry_at_second.contains("\"cf_tunnel_id\":\"tid-124\"")
+            && registry_at_second.contains("\"hostname\":\"a.example.com\"")
+            && registry_at_second.contains("\"hostname\":\"b.example.com\""),
+        "both same-name ledger rows must survive the second start: {registry_at_second}"
+    );
+    assert!(token_path.exists(), "second app must own the token file");
+    let requests_before = env.mock.requests().len();
+    let (ok_refuse, out_refuse) = run_tunnel_delete(&env, "app");
+    assert!(
+        !ok_refuse,
+        "delete by an ambiguous name must be refused: {out_refuse}"
+    );
+    assert!(
+        out_refuse.contains("tid-123  a.example.com")
+            && out_refuse.contains("tid-124  b.example.com")
+            && out_refuse.contains("by tunnel id"),
+        "refusal must list both candidates by tunnel id: {out_refuse}"
+    );
+    assert_eq!(
+        env.mock.requests().len(),
+        requests_before,
+        "a refused name delete must not call the remote API"
+    );
+    let registry_after_refusal = fs::read_to_string(registry_path(env.dir.path())).unwrap();
+    assert!(
+        registry_after_refusal.contains("\"cf_tunnel_id\":\"tid-123\"")
+            && registry_after_refusal.contains("\"cf_tunnel_id\":\"tid-124\""),
+        "refusal must keep both rows: {registry_after_refusal}"
+    );
+    let (ok_delete_first, out_delete_first) = run_tunnel_delete(&env, "tid-123");
+    assert!(
+        ok_delete_first,
+        "delete of tid-123 by id must succeed: {out_delete_first}"
+    );
+    let recorded = env.mock.requests();
+    let dns_pos = recorded.iter().rposition(|request| {
+        request.method == "DELETE" && request.path == "/client/v4/zones/zone1/dns_records/dns-123"
+    });
+    let tunnel_pos = recorded.iter().rposition(|request| {
+        request.method == "DELETE" && request.path == "/client/v4/accounts/acc1/cfd_tunnel/tid-123"
+    });
+    assert!(
+        dns_pos.is_some_and(|dns| tunnel_pos.is_some_and(|tunnel| dns < tunnel)),
+        "tid-123 delete must remove DNS before the tunnel: {:?}",
+        recorded
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        recorded.iter().all(|request| {
+            !(request.method == "DELETE"
+                && (request.path == "/client/v4/accounts/acc1/cfd_tunnel/tid-124"
+                    || request.path == "/client/v4/zones/zone1/dns_records/dns-124"))
+        }),
+        "deleting tid-123 must not touch tid-124 remotely: {:?}",
+        recorded
+            .iter()
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect::<Vec<_>>()
+    );
+    let registry_after_delete = fs::read_to_string(registry_path(env.dir.path())).unwrap();
+    assert!(
+        !registry_after_delete.contains("tid-123")
+            && registry_after_delete.contains("\"cf_tunnel_id\":\"tid-124\"")
+            && registry_after_delete.contains("\"name\":\"app\""),
+        "tid-124 row and live app service must remain: {registry_after_delete}"
+    );
+    assert!(
+        token_path.exists(),
+        "deleting tid-123 must leave the live app token file intact"
+    );
+    let (ok_detail, out_detail) = run_ft_with_env(
+        env.dir.path(),
+        &["detail", "app"],
+        &[("FT_CONFIG", &env.config_arg)],
+    );
+    assert!(ok_detail, "detail app must succeed: {out_detail}");
+    assert!(
+        out_detail.contains("tid-124"),
+        "live app must still be bound to tid-124: {out_detail}"
+    );
+    let (ok_kill_second, out_kill_second) = run_ft(env.dir.path(), &["kill", "app"]);
+    assert!(
+        ok_kill_second,
+        "cleanup kill app must succeed: {out_kill_second}"
+    );
+    let (ok_delete_second, out_delete_second) = run_tunnel_delete(&env, "tid-124");
+    assert!(
+        ok_delete_second,
+        "cleanup delete of tid-124 must succeed: {out_delete_second}"
     );
 }
 
@@ -5081,7 +5315,7 @@ fn named_start_kill_then_tunnel_delete_removes_the_remote_tunnel() {
     assert!(ok_kill, "`ft kill` failed: {out_kill}");
     assert!(
         out_kill.contains(
-            "Note: remote Cloudflare tunnel tid-123 kept; run 'ft tunnel delete kill-del-svc' to remove it."
+            "Note: remote Cloudflare tunnel tid-123 kept; run 'ft tunnel delete tid-123' to remove it."
         ),
         "kill note must name the tunnel id: {out_kill}"
     );

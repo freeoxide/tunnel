@@ -362,6 +362,105 @@ fn with_rollback(
     }
 }
 
+fn delete_dns_record_by_id(
+    transport: &dyn HttpTransport,
+    base: &str,
+    api_token: &str,
+    zone_id: &str,
+    dns_record_id: &str,
+    secrets: &[&str],
+) -> Result<()> {
+    let url = endpoint(
+        base,
+        &format!("zones/{zone_id}/dns_records/{dns_record_id}"),
+    );
+    let resp = transport.request("DELETE", &url, api_token, None)?;
+    if resp.status == 404 {
+        return Ok(());
+    }
+    ensure_success(&resp, secrets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_dns_rollback(
+    transport: &dyn HttpTransport,
+    base: &str,
+    api_token: &str,
+    account_id: &str,
+    zone_id: &str,
+    hostname: &str,
+    tunnel_id: &str,
+    secrets: &[&str],
+    dns_record_ids: Option<&[String]>,
+    original: anyhow::Error,
+) -> anyhow::Error {
+    let target = format!("{tunnel_id}.cfargotunnel.com");
+    let mut failures: Vec<String> = Vec::new();
+    let ids_to_delete: Vec<String> = match dns_record_ids {
+        Some(ids) => ids.to_vec(),
+        None => {
+            let list_url = endpoint(
+                base,
+                &format!("zones/{zone_id}/dns_records?type=CNAME&name={hostname}"),
+            );
+            let list_result = transport
+                .request("GET", &list_url, api_token, None)
+                .and_then(|resp| require_result::<Vec<DnsListRecord>>(&resp, secrets));
+            match list_result {
+                Ok(records) => records
+                    .iter()
+                    .filter(|record| {
+                        record.r#type.eq_ignore_ascii_case("CNAME")
+                            && record.content.as_deref().is_some_and(|content| {
+                                content
+                                    .trim()
+                                    .trim_end_matches('.')
+                                    .eq_ignore_ascii_case(&target)
+                            })
+                    })
+                    .map(|record| record.id.clone())
+                    .collect(),
+                Err(e) => {
+                    failures.push(format!(
+                        "could not list DNS records for {hostname} pointing at {target}: {}",
+                        sanitize(&format!("{e:#}"), secrets)
+                    ));
+                    Vec::new()
+                }
+            }
+        }
+    };
+    for dns_record_id in &ids_to_delete {
+        if let Err(e) =
+            delete_dns_record_by_id(transport, base, api_token, zone_id, dns_record_id, secrets)
+        {
+            failures.push(format!(
+                "could not delete DNS record {dns_record_id} for {hostname} pointing at {target}: {}",
+                sanitize(&format!("{e:#}"), secrets)
+            ));
+        }
+    }
+    if let Err(e) = delete_tunnel(
+        transport, base, api_token, account_id, None, None, tunnel_id,
+    ) {
+        failures.push(format!(
+            "could not delete tunnel {tunnel_id}: {}",
+            sanitize(&format!("{e:#}"), secrets)
+        ));
+    }
+    let original_text = sanitize(&format!("{original:#}"), secrets);
+    if failures.is_empty() {
+        anyhow::anyhow!(
+            "{original_text} (rolled back the DNS step for {hostname} and tunnel {tunnel_id})"
+        )
+    } else {
+        anyhow::anyhow!(
+            "{original_text} (rollback failed for tunnel {tunnel_id}: {}; a DNS record pointing at {target} and/or the tunnel may have been left behind; delete it manually)",
+            failures.join("; ")
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn bootstrap_tunnel(
     transport: &dyn HttpTransport,
@@ -455,7 +554,15 @@ pub fn bootstrap_tunnel(
         "content": target,
         "proxied": true,
     });
-    let dns_resp = transport.request("POST", &dns_url, api_token, Some(&dns_body))?;
+    let dns_resp = match transport.request("POST", &dns_url, api_token, Some(&dns_body)) {
+        Ok(resp) => resp,
+        Err(e) => {
+            return Err(with_dns_rollback(
+                transport, &base, api_token, account_id, zone_id, hostname, &tunnel_id, &secrets,
+                None, e,
+            ));
+        }
+    };
     let dns_ok = dns_resp.status < 400
         && serde_json::from_str::<CfResponse<Value>>(&dns_resp.body)
             .map(|env| env.success)
@@ -471,13 +578,15 @@ pub fn bootstrap_tunnel(
             }
             Ok(_) => {
                 let e = anyhow::anyhow!("Cloudflare API returned a DNS record without an id");
-                return Err(with_rollback(
-                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                return Err(with_dns_rollback(
+                    transport, &base, api_token, account_id, zone_id, hostname, &tunnel_id,
+                    &secrets, None, e,
                 ));
             }
             Err(e) => {
-                return Err(with_rollback(
-                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                return Err(with_dns_rollback(
+                    transport, &base, api_token, account_id, zone_id, hostname, &tunnel_id,
+                    &secrets, None, e,
                 ));
             }
         }
@@ -515,20 +624,44 @@ pub fn bootstrap_tunnel(
                     let e = anyhow::anyhow!(
                         "hostname '{hostname}' DNS record points at {target} but is not proxied; refusing to publish a DNS-only record"
                     );
-                    return Err(with_rollback(
-                        transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                    let matching_ids: Vec<String> = records
+                        .iter()
+                        .filter(|r| r.r#type.eq_ignore_ascii_case("CNAME") && content_matches(r))
+                        .map(|r| r.id.clone())
+                        .collect();
+                    return Err(with_dns_rollback(
+                        transport,
+                        &base,
+                        api_token,
+                        account_id,
+                        zone_id,
+                        hostname,
+                        &tunnel_id,
+                        &secrets,
+                        Some(&matching_ids),
+                        e,
                     ));
                 }
                 let e = anyhow::anyhow!(
                     "hostname '{hostname}' is already pointed at another target, not {target}"
                 );
-                return Err(with_rollback(
-                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                return Err(with_dns_rollback(
+                    transport,
+                    &base,
+                    api_token,
+                    account_id,
+                    zone_id,
+                    hostname,
+                    &tunnel_id,
+                    &secrets,
+                    Some(&[]),
+                    e,
                 ));
             }
             Err(e) => {
-                return Err(with_rollback(
-                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                return Err(with_dns_rollback(
+                    transport, &base, api_token, account_id, zone_id, hostname, &tunnel_id,
+                    &secrets, None, e,
                 ));
             }
         }
@@ -538,8 +671,8 @@ pub fn bootstrap_tunnel(
         "{}",
         cf_error_message(&dns_errors, dns_resp.status, &secrets)
     );
-    Err(with_rollback(
-        transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+    Err(with_dns_rollback(
+        transport, &base, api_token, account_id, zone_id, hostname, &tunnel_id, &secrets, None, e,
     ))
 }
 
@@ -640,14 +773,18 @@ mod tests {
     }
 
     struct MockTransport {
-        queue: Mutex<VecDeque<HttpResponse>>,
+        queue: Mutex<VecDeque<std::result::Result<HttpResponse, String>>>,
         requests: Mutex<Vec<RecordedRequest>>,
     }
 
     impl MockTransport {
         fn new(responses: Vec<HttpResponse>) -> Self {
+            Self::with_results(responses.into_iter().map(Ok).collect())
+        }
+
+        fn with_results(results: Vec<std::result::Result<HttpResponse, String>>) -> Self {
             Self {
-                queue: Mutex::new(responses.into()),
+                queue: Mutex::new(results.into()),
                 requests: Mutex::new(Vec::new()),
             }
         }
@@ -673,11 +810,11 @@ mod tests {
                     url: url.to_string(),
                     body: body.cloned(),
                 });
-            self.queue
-                .lock()
-                .expect("queue lock")
-                .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("mock transport queue is empty"))
+            match self.queue.lock().expect("queue lock").pop_front() {
+                Some(Ok(resp)) => Ok(resp),
+                Some(Err(e)) => Err(anyhow::anyhow!("{e}")),
+                None => Err(anyhow::anyhow!("mock transport queue is empty")),
+            }
         }
     }
 
@@ -946,6 +1083,164 @@ mod tests {
                 .iter()
                 .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-dnsonly")),
             "rollback delete must fire: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_dns_post_transport_error_rolls_back_dns_and_tunnel_and_names_tunnel() {
+        let transport = MockTransport::with_results(vec![
+            Ok(envelope_ok(
+                json!({"id": "tid-transport", "token": "tunnel-secret-value"}),
+            )),
+            Ok(envelope_ok(json!({}))),
+            Err("connection reset by peer api-secret-token tunnel-secret-value".to_string()),
+            Ok(envelope_ok(json!([
+                {"id": "dns-transport", "type": "CNAME", "proxied": true, "content": "tid-transport.cfargotunnel.com"},
+                {"id": "dns-other", "type": "CNAME", "proxied": true, "content": "elsewhere.example.com"}
+            ]))),
+            Ok(envelope_ok(json!({}))),
+            Ok(envelope_ok(json!({}))),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("a DNS transport error must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("connection reset"), "{text}");
+        assert!(text.contains("tid-transport"), "{text}");
+        assert!(!text.contains("api-secret-token"), "{text}");
+        assert!(!text.contains("tunnel-secret-value"), "{text}");
+        let recorded = transport.recorded();
+        assert_eq!(recorded[2].method, "POST");
+        assert!(
+            recorded[2].url.ends_with("/zones/zone1/dns_records"),
+            "{}",
+            recorded[2].url
+        );
+        assert_eq!(recorded[3].method, "GET");
+        assert!(
+            recorded[3]
+                .url
+                .contains("zones/zone1/dns_records?type=CNAME&name=app.example.com"),
+            "{}",
+            recorded[3].url
+        );
+        assert_eq!(recorded[4].method, "DELETE");
+        assert!(
+            recorded[4]
+                .url
+                .ends_with("/zones/zone1/dns_records/dns-transport"),
+            "{}",
+            recorded[4].url
+        );
+        assert_eq!(recorded[5].method, "DELETE");
+        assert!(
+            recorded[5]
+                .url
+                .ends_with("/accounts/acc1/cfd_tunnel/tid-transport"),
+            "{}",
+            recorded[5].url
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|r| !r.url.ends_with("/dns_records/dns-other")),
+            "a record pointing elsewhere must not be deleted: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_dns_unparseable_or_empty_id_rolls_back_created_record_before_tunnel() {
+        for (tunnel_id, dns_resp) in [
+            (
+                "tid-unparseable",
+                HttpResponse {
+                    status: 200,
+                    body: "not json".to_string(),
+                },
+            ),
+            ("tid-emptyid", envelope_ok(json!({"id": "  "}))),
+        ] {
+            let transport = MockTransport::new(vec![
+                envelope_ok(json!({"id": tunnel_id, "token": "tunnel-secret-value"})),
+                envelope_ok(json!({})),
+                dns_resp,
+                envelope_ok(
+                    json!([{"id": "dns-created", "type": "CNAME", "proxied": true, "content": format!("{tunnel_id}.cfargotunnel.com")}]),
+                ),
+                envelope_ok(json!({})),
+                envelope_ok(json!({})),
+            ]);
+            let err = run_bootstrap(&transport).expect_err("a bad DNS result must fail");
+            let text = format!("{err:#}");
+            assert!(text.contains(tunnel_id), "{text}");
+            assert!(!text.contains("tunnel-secret-value"), "{text}");
+            let recorded = transport.recorded();
+            let dns_delete = recorded.iter().position(|r| {
+                r.method == "DELETE" && r.url.ends_with("/zones/zone1/dns_records/dns-created")
+            });
+            let tunnel_delete = recorded.iter().position(|r| {
+                r.method == "DELETE" && r.url.ends_with(&format!("/cfd_tunnel/{tunnel_id}"))
+            });
+            assert!(
+                dns_delete.is_some_and(|dns| tunnel_delete.is_some_and(|tunnel| dns < tunnel)),
+                "created DNS record must be deleted before the tunnel: {recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstrap_dns_only_rollback_deletes_the_unproxied_record_before_the_tunnel() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-dnsonly2", "token": "tok"})),
+            envelope_ok(json!({})),
+            envelope_err(400, 81053, "already exists"),
+            envelope_ok(
+                json!([{"id": "dns-only2", "type": "CNAME", "proxied": false, "content": "tid-dnsonly2.cfargotunnel.com"}]),
+            ),
+            envelope_ok(json!({})),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("a DNS-only record must not be adopted");
+        assert!(format!("{err:#}").contains("not proxied"), "{err:#}");
+        let recorded = transport.recorded();
+        let dns_delete = recorded.iter().position(|r| {
+            r.method == "DELETE" && r.url.ends_with("/zones/zone1/dns_records/dns-only2")
+        });
+        let tunnel_delete = recorded
+            .iter()
+            .position(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-dnsonly2"));
+        assert!(
+            dns_delete.is_some_and(|dns| tunnel_delete.is_some_and(|tunnel| dns < tunnel)),
+            "unproxied record must be deleted before the tunnel: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_dns_rollback_failure_is_folded_into_the_error_without_secrets() {
+        let transport = MockTransport::with_results(vec![
+            Ok(envelope_ok(
+                json!({"id": "tid-rollbackfail", "token": "tunnel-secret-value"}),
+            )),
+            Ok(envelope_ok(json!({}))),
+            Err("dns post failed api-secret-token".to_string()),
+            Ok(envelope_err(
+                500,
+                1000,
+                "list failed api-secret-token tunnel-secret-value",
+            )),
+            Ok(envelope_ok(json!({}))),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("a DNS transport error must fail");
+        let text = format!("{err:#}");
+        assert!(text.contains("rollback failed"), "{text}");
+        assert!(text.contains("tid-rollbackfail"), "{text}");
+        assert!(text.contains("may have been left behind"), "{text}");
+        assert!(!text.contains("api-secret-token"), "{text}");
+        assert!(!text.contains("tunnel-secret-value"), "{text}");
+        let recorded = transport.recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-rollbackfail")),
+            "tunnel rollback must still be attempted after a DNS list failure: {recorded:?}"
         );
     }
 
