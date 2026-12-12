@@ -15,7 +15,7 @@ pub mod start;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::cli::{Cli, Command};
 
@@ -26,9 +26,43 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
+fn reject_misplaced_start_flags(cli: &Cli) -> Result<()> {
+    if cli.command.is_none() {
+        return Ok(());
+    }
+    let mut misplaced = Vec::new();
+    if cli.name.is_some() {
+        misplaced.push("--name");
+    }
+    if cli.foreground {
+        misplaced.push("--foreground");
+    }
+    if cli.port.is_some() {
+        misplaced.push("--port");
+    }
+    if cli.yes {
+        misplaced.push("--yes");
+    }
+    if cli.spa {
+        misplaced.push("--spa");
+    }
+    if cli.cors {
+        misplaced.push("--cors");
+    }
+    if misplaced.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "misplaced flag(s) {} before a subcommand are ignored by it; place \
+         them after the subcommand (e.g. `ft proxy 3000 --name foo`)",
+        misplaced.join(", ")
+    )
+}
+
 /// Dispatch the parsed CLI; `None` falls through to the implicit START (dir
 /// defaults to `.`).
 pub async fn run(cli: Cli) -> Result<()> {
+    reject_misplaced_start_flags(&cli)?;
     if matches!(
         cli.command,
         Some(
@@ -104,5 +138,68 @@ pub async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("ft").chain(args.iter().copied())).expect("parse")
+    }
+
+    #[test]
+    fn misplaced_name_before_a_subcommand_is_rejected() {
+        let cli = parse(&["--name", "foo", "proxy", "3000"]);
+        let err = reject_misplaced_start_flags(&cli)
+            .expect_err("`ft --name foo proxy 3000` must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("--name"),
+            "message must name --name: {message}"
+        );
+        assert!(
+            message.contains("after the subcommand"),
+            "message must name the fix: {message}"
+        );
+    }
+
+    #[test]
+    fn misplaced_foreground_before_a_subcommand_is_rejected() {
+        let cli = parse(&["-f", "proxy", "3000"]);
+        let err =
+            reject_misplaced_start_flags(&cli).expect_err("`ft -f proxy 3000` must be rejected");
+        assert!(
+            err.to_string().contains("--foreground"),
+            "message must name --foreground: {err}"
+        );
+    }
+
+    #[test]
+    fn normal_subcommands_pass_the_guard() {
+        for args in [
+            vec!["proxy", "3000"],
+            vec!["proxy", "3000", "--name", "api", "--foreground"],
+            vec!["ls"],
+        ] {
+            let cli = parse(&args);
+            assert!(
+                reject_misplaced_start_flags(&cli).is_ok(),
+                "`ft {}` must pass the guard",
+                args.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn env_sourced_token_does_not_trip_the_guard() {
+        let mut cli = parse(&["proxy", "3000"]);
+        cli.token = Some("sekrit".to_string());
+        assert!(
+            reject_misplaced_start_flags(&cli).is_ok(),
+            "an FT_TOKEN-sourced token must not trip the guard"
+        );
     }
 }

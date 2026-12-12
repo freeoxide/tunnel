@@ -46,8 +46,9 @@ pub fn router_with(dir: PathBuf, flags: crate::model::StaticFlags) -> Router {
         let expected: Arc<str> = expected.into();
         router = router.layer(from_fn_with_state(expected, require_token));
     }
-    // Above the token guard so 401s carry the headers. Preflight stays
-    // unanswered (405): with --token cross-origin Bearer can never work.
+    // Above the token guard so 401s carry the headers. Preflight is not
+    // answered: 405 without --token, 401 without credentials with it, so
+    // cross-origin Bearer can never work.
     if cors {
         router = router
             .layer(SetResponseHeaderLayer::overriding(
@@ -1625,6 +1626,25 @@ mod origin_flags_tests {
         assert_eq!(query_param("token=a%20b", "token").as_deref(), Some("a b"));
         assert_eq!(query_param("token=%FF", "token"), None);
         assert_eq!(bearer_token("bearersekrit"), None);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_without_credentials_is_401_and_carries_cors_headers() {
+        let dir = spa_dir();
+        let app = flagged_router(dir.path(), false, true, Some("sekrit"));
+        let resp = app.oneshot(req("OPTIONS", "/")).await.expect("oneshot");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated preflight with --token must 401, not 405"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*",
+            "the 401 must still carry the CORS origin header"
+        );
     }
 }
 

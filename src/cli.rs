@@ -45,8 +45,8 @@ pub struct Cli {
     pub spa: bool,
 
     /// Send permissive CORS headers (`Access-Control-Allow-Origin: *`, methods
-    /// GET/HEAD/OPTIONS) on this static origin. Preflights get 405, so with
-    /// `--token` a browser must use `?token=`; GET/HEAD is preflight-free.
+    /// GET/HEAD/OPTIONS) on this static origin. Preflight gets 405 without
+    /// `--token` (401 unauthenticated with it); browsers must use `?token=`.
     #[arg(long)]
     pub cors: bool,
 

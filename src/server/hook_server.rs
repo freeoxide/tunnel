@@ -1635,8 +1635,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_get_on_the_inspect_paths_is_405_and_unrecorded() {
-        // get() routes 405 other methods themselves, before the fallback —
-        // pinned against axum changes.
+        // get() routes 405 non-GET/HEAD methods before the fallback; HEAD
+        // shares the GET handler (200) — pinned below.
         let tmp = tempfile::tempdir().expect("tempdir");
         let log = Arc::new(Mutex::new(
             HookLog::load(tmp.path().join("requests.json"), usize::from(DEFAULT_KEEP))
@@ -1790,6 +1790,31 @@ mod tests {
             reloaded.next_seq(),
             4,
             "seqs must continue past the evicted records"
+        );
+    }
+
+    #[tokio::test]
+    async fn head_on_the_inspect_paths_is_200_and_unrecorded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(Mutex::new(
+            HookLog::load(tmp.path().join("requests.json"), usize::from(DEFAULT_KEEP))
+                .expect("load"),
+        ));
+        for path in [INSPECT_PATH, JSON_PATH] {
+            let resp = router(log.clone())
+                .oneshot(req("HEAD", path, b""))
+                .await
+                .expect("oneshot");
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "HEAD {path} must ride the GET handler"
+            );
+        }
+        assert_eq!(
+            lock(&log).snapshot().len(),
+            0,
+            "HEAD inspect views must not be recorded"
         );
     }
 }

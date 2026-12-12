@@ -110,16 +110,29 @@ pub(crate) fn is_sensitive_dir(dir: &Path) -> bool {
         None => true,
     };
 
-    let state_overlapped = match crate::state::StateDir::new() {
-        Ok(state) => {
-            let root =
-                std::fs::canonicalize(state.root()).unwrap_or_else(|_| state.root().to_path_buf());
-            dir == root || dir.starts_with(&root) || root.starts_with(&dir)
-        }
+    let state_overlap = match crate::state::StateDir::new() {
+        Ok(state) => state_overlapped(&dir, state.root()),
         Err(_) => true,
     };
 
-    home_overlapped || state_overlapped
+    home_overlapped || state_overlap
+}
+
+fn canonicalize_ancestor(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(suffix) => canonical.join(suffix),
+                Err(_) => canonical,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn state_overlapped(dir: &Path, root: &Path) -> bool {
+    let root = canonicalize_ancestor(root);
+    dir == root || dir.starts_with(&root) || root.starts_with(dir)
 }
 
 pub(crate) fn resolve_dir(dir: &Path) -> Result<PathBuf> {
@@ -769,7 +782,7 @@ pub(crate) async fn drain_and_announce<R>(
 
 #[cfg(test)]
 mod tests {
-    use super::{EntryGuard, is_sensitive_dir};
+    use super::{EntryGuard, is_sensitive_dir, state_overlapped};
     use crate::model::{Registry, Service, ServiceKind, StaticFlags};
     use crate::state::StateDir;
     #[cfg(unix)]
@@ -878,6 +891,53 @@ mod tests {
         assert!(
             !entry_present(&state, id),
             "EntryGuard must remove the registry entry even on panic"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_overlap_refuses_dir_under_symlinked_ancestor_of_nonexistent_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir real");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink ancestor");
+        let root = link.join("freeoxide").join("tunnel");
+        assert!(!root.exists(), "root must not exist yet");
+        let dir = std::fs::canonicalize(&real).expect("canonicalize real");
+        assert!(
+            state_overlapped(&dir, &root),
+            "ancestor of a not-yet-existing root under a symlinked ancestor must overlap"
+        );
+    }
+
+    #[test]
+    fn state_overlap_leaves_unrelated_dir_alone() {
+        let dir_tmp = tempfile::tempdir().expect("tempdir");
+        let root_tmp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(dir_tmp.path()).expect("canonicalize dir");
+        let root = root_tmp.path().join("ft-state");
+        assert!(
+            !state_overlapped(&dir, &root),
+            "unrelated dir must not overlap a nonexistent root elsewhere"
+        );
+    }
+
+    #[test]
+    fn state_overlap_covers_existing_subtree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ft-state");
+        let sub = root.join("services");
+        std::fs::create_dir_all(&sub).expect("mkdir existing root subtree");
+        let canonical_root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let canonical_sub = std::fs::canonicalize(&sub).expect("canonicalize sub");
+        assert!(
+            state_overlapped(&canonical_sub, &root),
+            "a dir inside the existing root must overlap"
+        );
+        assert!(
+            state_overlapped(&canonical_root, &root),
+            "the existing root itself must overlap"
         );
     }
 }

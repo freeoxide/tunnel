@@ -68,8 +68,9 @@ pub struct StaticFlags {
     /// `--spa`: rewrite unmatched paths to the root `index.html` — never
     /// dotfiles/traversal/symlink-escape refusals (see static_server docs).
     pub spa: bool,
-    /// `--cors`: permissive CORS headers; preflight deliberately 405s, so a
-    /// cross-origin browser cannot use Bearer auth (falls back to `?token=`).
+    /// `--cors`: permissive CORS headers; preflight is not answered (405
+    /// without `--token`, 401 without credentials with it), so cross-origin
+    /// Bearer can never work — use `?token=`.
     pub cors: bool,
     /// `--token`: required on every request (Bearer or `?token=`),
     /// constant-time, 401 BEFORE confinement — no 404 tree probing.

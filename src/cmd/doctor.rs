@@ -249,7 +249,7 @@ fn service_checks(
             hint: Some(format!(
                 "check what pid {} is and stop it if it is the command; \
                  `ft kill {}` removes the stale entry (the kill cannot \
-                 signal the command: the worker that owned the group is gone)",
+                 signal the command: the worker that spawned it is gone)",
                 probe.pid, svc.name
             )),
         });
