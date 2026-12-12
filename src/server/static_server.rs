@@ -386,6 +386,10 @@ fn resolve_regular_file_under(path: &Path, root: &Path) -> Option<PathBuf> {
     (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
 }
 
+fn exists_on_disk(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let raw = request.uri().path().to_owned();
@@ -405,9 +409,7 @@ async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next)
     }
     let candidate = candidate_path(&root, &decoded);
     let shell = tokio::task::spawn_blocking(move || {
-        // Exists on disk, even dangling: its 404 was deliberate, not a
-        // miss to paper over.
-        if std::fs::symlink_metadata(&candidate).is_ok() {
+        if exists_on_disk(&candidate) {
             return None;
         }
         let resolved = resolve_regular_file_under(&root.join("index.html"), &root)?;

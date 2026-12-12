@@ -404,7 +404,9 @@ pub(crate) async fn poll_for_url(
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    fail_timeout(state, id, name, worker_pid).await
+    fail_timeout(state, id, name, worker_pid)
+        .await
+        .map(|never| match never {})
 }
 
 /// Group-kill the worker, remove the entry by id (bypasses the start-grace
@@ -438,7 +440,7 @@ pub(crate) async fn fail_timeout(
     id: u64,
     name: &str,
     worker_pid: u32,
-) -> Result<()> {
+) -> Result<std::convert::Infallible> {
     teardown(state, id, worker_pid, "URL timeout").await;
     let reason = last_reason(state, name);
     bail!("timed out waiting for the tunnel URL{reason}")

@@ -207,9 +207,8 @@ fn is_loopback_http_authority(authority: &str) -> bool {
         if let Some(port) = authority
             .strip_prefix(host)
             .and_then(|rest| rest.strip_prefix(':'))
-            && !port.is_empty()
-            && port.len() <= 5
             && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok()
         {
             return true;
         }
@@ -1350,6 +1349,8 @@ mod tests {
             "http://evil.example/127.0.0.1",
             "http://127.0.0.1:abc",
             "http://127.0.0.1:123456",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:65536",
             "http://127.0.0.1:80@127.0.0.2",
             "http://127.0.0.1\\@evil.example",
             "http://[::1]x",
@@ -1377,6 +1378,7 @@ mod tests {
         for url in [
             "http://127.0.0.1",
             "http://127.0.0.1:8787/client/v4",
+            "http://127.0.0.1:65535",
             "http://localhost",
             "http://localhost:8080/client/v4",
             "http://[::1]",

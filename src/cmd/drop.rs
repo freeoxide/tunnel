@@ -216,7 +216,7 @@ async fn poll_for_published_service(
     }
     fail_timeout(state, id, name, worker_pid)
         .await
-        .map(|()| unreachable!("fail_timeout always returns Err"))
+        .map(|never| match never {})
 }
 
 #[allow(clippy::too_many_arguments)]
