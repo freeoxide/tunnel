@@ -4196,6 +4196,11 @@ fn handle_cf_connection(
     cfboot_create_count: Arc<std::sync::atomic::AtomicU32>,
     cfboot_last_suffix: Arc<std::sync::atomic::AtomicU32>,
 ) {
+    // BSD accept(2) inherits the listener's O_NONBLOCK (Linux does not), so a macOS
+    // WouldBlock here would drop the request before its bytes arrive.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -5529,6 +5534,14 @@ fn named_pidfile_without_registration_fails_start_and_rolls_back_remote_tunnel()
     assert!(
         !out_start.contains("Started"),
         "a pidfile alone must not announce a started service: {out_start}"
+    );
+    assert!(
+        env.mock
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST"
+                && request.path == "/client/v4/accounts/acc1/cfd_tunnel"),
+        "expected tunnel creation before rollback, start output: {out_start}"
     );
     assert_dns_then_tunnel_deleted(&env);
     match fs::read_to_string(registry_path(env.dir.path())) {
