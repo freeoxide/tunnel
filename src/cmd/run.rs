@@ -133,28 +133,52 @@ async fn run_background(
         return Err(e);
     }
 
-    // Shared mtime-gated loop + one extra condition: cloudflared connects
-    // lazily — the command must actually be listening.
-    let registry_path = state.registry_path();
-    let mut last_mtime = std::fs::metadata(&registry_path)
-        .and_then(|m| m.modified())
-        .ok();
     let deadline = Instant::now() + POLL_TIMEOUT;
     let mut origin_up = false;
+    let mut published: Option<Service> = None;
     loop {
         if Instant::now() >= deadline {
             break;
         }
 
-        let new_mtime = std::fs::metadata(&registry_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let snapshot: Option<Option<Service>> = if new_mtime != last_mtime {
-            last_mtime = new_mtime;
-            Some(match Registry::load(&state) {
-                Ok(reg) => reg.find(&id.to_string()).cloned(),
-                Err(e) => {
-                    start::teardown(&state, id, worker_pid, "registry read error").await;
+        let snapshot = match Registry::load(&state) {
+            Ok(reg) => reg.find(&id.to_string()).cloned(),
+            Err(e) => {
+                start::teardown(&state, id, worker_pid, "registry read error").await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return Err(e);
+            }
+        };
+
+        match snapshot {
+            None => {
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
+            }
+            Some(svc) => {
+                if svc.public_url.is_some() {
+                    published = Some(svc.clone());
+                }
+                if !proc::pid_alive(worker_pid) {
+                    let result =
+                        fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
                     if let Some(b) = &bootstrap {
                         crate::backend::cleanup_failed_named_bootstrap(
                             &state,
@@ -164,61 +188,29 @@ async fn run_background(
                         )
                         .await;
                     }
-                    return Err(e);
+                    return result;
                 }
-            })
-        } else {
-            if !proc::pid_alive(worker_pid) {
-                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
-                }
-                return result;
-            }
-            None
-        };
-
-        match snapshot {
-            Some(Some(svc)) if svc.public_url.is_some() => {
-                origin_up = doctor::origin_alive_async(svc.port).await;
-                if origin_up {
-                    output::print_started(&svc);
-                    return Ok(());
+                if let Some(published_svc) = &published {
+                    origin_up = doctor::origin_alive_async(published_svc.port).await;
+                    if origin_up {
+                        output::print_started(published_svc);
+                        return Ok(());
+                    }
+                } else if !proc::pid_alive(svc.worker_pid) {
+                    let result =
+                        fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return result;
                 }
             }
-            Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
-                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
-                }
-                return result;
-            }
-            Some(None) => {
-                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
-                }
-                return result;
-            }
-            _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }

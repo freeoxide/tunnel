@@ -2234,6 +2234,98 @@ fn run_publishes_the_tunnel_once_the_origin_accepts_and_kill_stops_the_whole_tre
     );
 }
 
+#[test]
+fn run_succeeds_when_the_origin_starts_listening_after_the_url_was_published() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    seed_registry(dir.path(), "{\"next_id\":2,\"services\":[]}");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let port_arg = port.to_string();
+
+    let started = std::time::Instant::now();
+    let run_child = Command::new(ft_bin())
+        .args([
+            "run",
+            "--port",
+            &port_arg,
+            "--name",
+            "poll-late-origin",
+            "--",
+            "sleep",
+            "30",
+        ])
+        .env("XDG_STATE_HOME", dir.path())
+        .env("RUST_LOG", "")
+        .env("PATH", &path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning the late-origin run");
+    assert!(
+        wait_for_registry_entry(dir.path(), "\"poll-late-origin\""),
+        "the run must reserve its entry"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind the origin port");
+    assert!(
+        wait_for_port_accept(port),
+        "the origin must be accepting once bound"
+    );
+    let run_output = run_child
+        .wait_with_output()
+        .expect("waiting for the late-origin run");
+    let elapsed = started.elapsed();
+    let ok = run_output.status.success();
+    let mut out = String::from_utf8_lossy(&run_output.stdout).into_owned();
+    out.push_str(&String::from_utf8_lossy(&run_output.stderr));
+    let registry_at_start = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = json_u64_field(&registry_at_start, "worker_pid").unwrap_or(0);
+    let worker_live_at_start =
+        process_alive_zombie_aware(u32::try_from(worker_pid).unwrap_or(u32::MAX));
+
+    assert!(
+        ok,
+        "the run must succeed once the late origin accepts, got: {out}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the run must succeed promptly after the origin binds, not at the 30 s poll timeout, took {elapsed:?}"
+    );
+    assert!(
+        out.contains("Started poll-late-origin"),
+        "expected the started line, got: {out}"
+    );
+    assert!(
+        out.contains("https://fake-e2e-words.trycloudflare.com"),
+        "expected the fake tunnel URL in the run output, got: {out}"
+    );
+    assert!(
+        registry_at_start.contains("\"name\":\"poll-late-origin\"")
+            && registry_at_start.contains("https://fake-e2e-words.trycloudflare.com"),
+        "expected the published run entry to stay registered, registry: {registry_at_start}"
+    );
+    assert!(
+        worker_pid > 1 && worker_live_at_start,
+        "the published service must stay up after ft run exits, worker pid {worker_pid}"
+    );
+
+    let (ok_kill, out_kill) = run_ft(dir.path(), &["kill", "poll-late-origin"]);
+    assert!(ok_kill, "ft kill poll-late-origin failed: {out_kill}");
+    let after_kill = fs::read_to_string(registry_path(dir.path())).unwrap();
+    assert!(
+        after_kill.contains("\"services\":[]"),
+        "kill must empty the registry, got: {after_kill}"
+    );
+    assert!(
+        wait_for_process_death(u32::try_from(worker_pid).unwrap_or(u32::MAX)),
+        "worker pid {worker_pid} must be dead after ft kill"
+    );
+    drop(origin);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn start_answering_no_to_the_sensitive_prompt_aborts_without_publishing() {
