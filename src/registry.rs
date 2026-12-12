@@ -322,9 +322,8 @@ impl Registry {
     }
 
     pub fn upsert_remote_tunnel(&mut self, tunnel: RemoteTunnel) {
-        self.tunnels.retain(|existing| {
-            existing.name != tunnel.name && existing.cf_tunnel_id != tunnel.cf_tunnel_id
-        });
+        self.tunnels
+            .retain(|existing| existing.cf_tunnel_id != tunnel.cf_tunnel_id);
         self.tunnels.push(tunnel);
     }
 
@@ -1073,5 +1072,64 @@ mod tests {
         let after = std::fs::read(state.registry_path()).expect("read after");
         assert_eq!(after, before, "refused mutation must not reach disk");
         assert!(Registry::load(&state).expect("load").services.is_empty());
+    }
+
+    #[test]
+    fn upsert_remote_tunnel_keeps_two_same_name_rows_with_different_ids() {
+        let mut reg = Registry::default();
+        reg.upsert_remote_tunnel(remote_tunnel("tid-1"));
+        let mut second = remote_tunnel("tid-2");
+        second.hostname = "b.example.com".to_string();
+        second.cf_dns_record_id = Some("dns-2".to_string());
+        reg.upsert_remote_tunnel(second);
+        let ids: Vec<&str> = reg
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.cf_tunnel_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tid-1", "tid-2"]);
+        assert!(reg.tunnels.iter().all(|tunnel| tunnel.name == "named-svc"));
+        assert_eq!(reg.tunnels[0].hostname, "app.example.com");
+        assert_eq!(reg.tunnels[1].hostname, "b.example.com");
+        assert!(reg.validate().is_ok(), "same-name rows must validate");
+    }
+
+    #[test]
+    fn upsert_remote_tunnel_replaces_only_the_row_with_the_same_id() {
+        let mut reg = Registry::default();
+        reg.upsert_remote_tunnel(remote_tunnel("tid-1"));
+        let mut second = remote_tunnel("tid-2");
+        second.hostname = "b.example.com".to_string();
+        second.cf_dns_record_id = Some("dns-2".to_string());
+        reg.upsert_remote_tunnel(second);
+        let mut other = remote_tunnel("tid-3");
+        other.name = "other-svc".to_string();
+        other.hostname = "c.example.com".to_string();
+        reg.upsert_remote_tunnel(other);
+        let mut replacement = remote_tunnel("tid-1");
+        replacement.hostname = "a2.example.com".to_string();
+        replacement.cf_dns_record_id = Some("dns-9".to_string());
+        reg.upsert_remote_tunnel(replacement);
+        assert_eq!(reg.tunnels.len(), 3);
+        let tid1 = reg
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.cf_tunnel_id == "tid-1")
+            .expect("tid-1 row");
+        assert_eq!(tid1.hostname, "a2.example.com");
+        assert_eq!(tid1.cf_dns_record_id.as_deref(), Some("dns-9"));
+        let tid2 = reg
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.cf_tunnel_id == "tid-2")
+            .expect("tid-2 row must be preserved");
+        assert_eq!(tid2.hostname, "b.example.com");
+        assert_eq!(tid2.cf_dns_record_id.as_deref(), Some("dns-2"));
+        let tid3 = reg
+            .tunnels
+            .iter()
+            .find(|tunnel| tunnel.cf_tunnel_id == "tid-3")
+            .expect("tid-3 row must be preserved");
+        assert_eq!(tid3.name, "other-svc");
     }
 }

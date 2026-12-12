@@ -82,27 +82,36 @@ pub async fn run(target: String) -> Result<()> {
         }
     }
     if service.backend == TunnelBackendKind::CloudflareNamed {
-        let tunnel_id = service.cf_tunnel_id.clone().unwrap_or_else(|| {
-            Registry::load(&state)
-                .ok()
-                .and_then(|reg| {
-                    reg.tunnels
+        let tunnel_id = service
+            .cf_tunnel_id
+            .clone()
+            .filter(|tunnel_id| !tunnel_id.is_empty())
+            .or_else(|| {
+                Registry::load(&state).ok().and_then(|reg| {
+                    let mut by_name = reg
+                        .tunnels
                         .iter()
-                        .find(|tunnel| tunnel.name == service.name)
-                        .map(|tunnel| tunnel.cf_tunnel_id.clone())
+                        .filter(|tunnel| tunnel.name == service.name);
+                    match (by_name.next(), by_name.next()) {
+                        (Some(row), None) => {
+                            Some(row.cf_tunnel_id.clone()).filter(|id| !id.is_empty())
+                        }
+                        _ => None,
+                    }
                 })
-                .unwrap_or_default()
-        });
-        if tunnel_id.is_empty() {
-            println!(
-                "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
-                service.name
-            );
-        } else {
-            println!(
-                "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {}' to remove it.",
-                service.name
-            );
+            });
+        match tunnel_id {
+            Some(tunnel_id) => {
+                println!(
+                    "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {tunnel_id}' to remove it."
+                );
+            }
+            None => {
+                println!(
+                    "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
+                    service.name
+                );
+            }
         }
     }
     Ok(())
@@ -130,19 +139,29 @@ pub(crate) async fn teardown_service(state: &StateDir, svc: &Service) -> Teardow
             {
                 proc::terminate_orphan_with(p, &identity).await;
             }
+            let still_worker = proc::pid_matches(svc.worker_pid, "--foreground");
+            let still_tunnel = svc
+                .tunnel_pid
+                .map(|p| proc::pid_matches_identity(p, &identity))
+                .unwrap_or(false);
             TeardownOutcome {
                 worker_ours,
-                still_alive: false,
+                still_alive: still_worker || still_tunnel,
             }
         }
         TeardownKind::BackgroundGroup => {
             let worker_alive = proc::pid_matches(svc.worker_pid, "run-worker");
-            let tunnel_alive = svc
-                .tunnel_pid
-                .map(|p| proc::pid_matches_identity(p, &identity))
-                .unwrap_or(false);
-            if worker_alive || tunnel_alive {
+            if worker_alive {
                 proc::shutdown_process_group(svc.worker_pid).await;
+                if let Some(p) = svc.tunnel_pid
+                    && proc::pid_matches_identity(p, &identity)
+                {
+                    proc::terminate_orphan_with(p, &identity).await;
+                }
+            } else if let Some(p) = svc.tunnel_pid
+                && proc::pid_matches_identity(p, &identity)
+            {
+                proc::terminate_orphan_with(p, &identity).await;
             }
             let still_worker = proc::pid_matches(svc.worker_pid, "run-worker");
             let still_tunnel = svc
@@ -256,5 +275,119 @@ mod tests {
     fn unknown_target_reports_not_found() {
         let mut reg = reg_with(svc(false));
         assert!(plan_kill(&mut reg, "nope").is_none());
+    }
+
+    #[cfg(unix)]
+    struct TeardownDecoy {
+        child: std::process::Child,
+    }
+
+    #[cfg(unix)]
+    impl TeardownDecoy {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TeardownDecoy {
+        fn drop(&mut self) {
+            let group = nix::unistd::Pid::from_raw(-(self.child.id() as i32));
+            let _ = nix::sys::signal::kill(group, nix::sys::signal::Signal::SIGKILL);
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_teardown_decoy(arg0: Option<&str>, argv_needle: Option<&str>) -> TeardownDecoy {
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sh");
+        if let Some(arg0) = arg0 {
+            command.arg0(arg0);
+        }
+        command
+            .arg("-c")
+            .arg("while :; do sleep 30; done")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(needle) = argv_needle {
+            command.arg(needle);
+        }
+        let child = command
+            .process_group(0)
+            .spawn()
+            .expect("spawn teardown decoy");
+        let decoy = TeardownDecoy { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !proc::pid_matches(decoy.pid(), "while :; do sleep 30; done") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "teardown decoy never became probe-ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        decoy
+    }
+
+    #[cfg(unix)]
+    async fn wait_teardown_decoy_exit(child: &mut std::process::Child, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().expect("try_wait the decoy").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} did not die within the bound"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_service_kills_an_orphaned_tunnel_when_the_worker_is_dead() {
+        let mut tunnel = spawn_teardown_decoy(Some("cloudflared"), None);
+        let mut service = svc(false);
+        service.worker_pid = 4_000_000;
+        service.tunnel_pid = Some(tunnel.pid());
+        let state = StateDir::new_at(PathBuf::from("/tmp/ft-teardown-test-state"));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            teardown_service(&state, &service),
+        )
+        .await
+        .expect("teardown of an orphaned tunnel must complete within the bound");
+        assert!(
+            !outcome.worker_ours,
+            "a dead worker must report as not ours"
+        );
+        assert!(
+            !outcome.still_alive,
+            "the orphaned tunnel must be gone after teardown"
+        );
+        wait_teardown_decoy_exit(&mut tunnel.child, "the orphaned tunnel decoy").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn teardown_service_kills_a_tunnel_that_escaped_the_worker_group() {
+        let mut worker = spawn_teardown_decoy(None, Some("run-worker"));
+        let mut tunnel = spawn_teardown_decoy(Some("cloudflared"), None);
+        let mut service = svc(false);
+        service.worker_pid = worker.pid();
+        service.tunnel_pid = Some(tunnel.pid());
+        let state = StateDir::new_at(PathBuf::from("/tmp/ft-teardown-test-state"));
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            teardown_service(&state, &service),
+        )
+        .await
+        .expect("teardown of a live worker group must complete within the bound");
+        assert!(outcome.worker_ours, "a live worker must report as ours");
+        assert!(
+            !outcome.still_alive,
+            "the worker and the tunnel that escaped its group must both be gone"
+        );
+        wait_teardown_decoy_exit(&mut worker.child, "the worker decoy").await;
+        wait_teardown_decoy_exit(&mut tunnel.child, "the escaped tunnel decoy").await;
     }
 }

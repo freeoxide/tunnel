@@ -184,15 +184,7 @@ pub async fn run() -> Result<()> {
                     !svc.foreground,
                     "foreground zombie reached teardown — sanitize must skip it"
                 );
-                let worker_ours = proc::pid_matches(svc.worker_pid, "run-worker");
-                let identity = svc.process_identity(&state);
-                let cloudflared_ours = svc
-                    .tunnel_pid
-                    .map(|p| proc::pid_matches_identity(p, &identity))
-                    .unwrap_or(false);
-                if worker_ours || cloudflared_ours {
-                    proc::shutdown_process_group(svc.worker_pid).await;
-                }
+                crate::cmd::kill::teardown_service(&state, svc).await;
                 bullets.push((svc.name.clone(), reason.describe(svc)));
             }
             Action::Keep | Action::SkipForeground => {}

@@ -150,6 +150,10 @@ fn cloudflared_check() -> Check {
     }
 }
 
+fn env_token_is_set(env_name: &str) -> bool {
+    std::env::var(env_name).is_ok_and(|value| !value.trim().is_empty())
+}
+
 pub(crate) fn cloudflare_named_checks(config: &Config, services: &[Service]) -> Vec<Check> {
     let named_services: Vec<&Service> = services
         .iter()
@@ -204,8 +208,7 @@ pub(crate) fn cloudflare_named_checks(config: &Config, services: &[Service]) -> 
                 )),
             }),
             Some(ProfileConfig::CloudflareNamed(profile)) => {
-                let token_set = std::env::var_os(&profile.api_token_env)
-                    .is_some_and(|value| !value.is_empty());
+                let token_set = env_token_is_set(&profile.api_token_env);
                 if token_set {
                     checks.push(Check {
                         name: format!("cloudflare-named {profile_name}"),
@@ -331,6 +334,12 @@ fn frp_profile_problem(profile: &FrpProfile) -> Option<String> {
     {
         return Some("server_addr is empty or invalid".to_string());
     }
+    if let Some(scheme) = profile.scheme.as_deref()
+        && scheme != "http"
+        && scheme != "https"
+    {
+        return Some(format!("scheme '{scheme}' is not 'http' or 'https'"));
+    }
     match profile.mode {
         FrpMode::CustomDomains => match profile.hostname.as_deref() {
             Some(hostname) if is_valid_hostname(hostname) => None,
@@ -344,7 +353,7 @@ fn frp_profile_problem(profile: &FrpProfile) -> Option<String> {
 }
 
 fn frp_token_check(profile_name: &str, env_name: &str) -> Check {
-    let is_set = std::env::var_os(env_name).is_some_and(|value| !value.is_empty());
+    let is_set = env_token_is_set(env_name);
     Check {
         name: format!("frp token_env {profile_name}"),
         status: if is_set {
@@ -1548,5 +1557,115 @@ mod tests {
         assert_ne!(find(&checks, "ssh").status, CheckStatus::Fail);
         let profile = find(&checks, "sish profile for alpha");
         assert_eq!(profile.status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn cloudflare_named_checks_warn_when_token_env_is_whitespace_only() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_WS_NAMED_D4", "   ") };
+        let config = named_doctor_config("FT_DOCTOR_WS_NAMED_D4");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_WS_NAMED_D4") };
+        let token = checks
+            .iter()
+            .find(|check| check.detail.contains("FT_DOCTOR_WS_NAMED_D4"))
+            .expect("named check must name the env var");
+        assert_eq!(token.status, CheckStatus::Warn);
+        assert!(token.detail.contains("is not set"), "got: {}", token.detail);
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_when_frp_token_env_is_whitespace_only() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_WS_FRP_D5", " \t ") };
+        let cfg = doctor_config(
+            None,
+            vec![("frd", doctor_frp_profile(Some("FT_DOCTOR_WS_FRP_D5")))],
+        );
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_WS_FRP_D5") };
+        let token = find(&checks, "frp token_env frd");
+        assert_eq!(token.status, CheckStatus::Warn);
+        assert!(token.detail.contains("is not set"), "got: {}", token.detail);
+    }
+
+    #[test]
+    fn env_token_is_set_requires_a_non_whitespace_utf8_value() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_TOKEN_HELPER_D7") };
+        assert!(!env_token_is_set("FT_DOCTOR_TOKEN_HELPER_D7"));
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_TOKEN_HELPER_D7", "   ") };
+        assert!(!env_token_is_set("FT_DOCTOR_TOKEN_HELPER_D7"));
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_TOKEN_HELPER_D7", "  token  ") };
+        assert!(env_token_is_set("FT_DOCTOR_TOKEN_HELPER_D7"));
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_TOKEN_HELPER_D7") };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_token_is_set_treats_a_non_utf8_value_as_unset() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe {
+            std::env::set_var(
+                "FT_DOCTOR_TOKEN_NONUTF8_D6",
+                std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+            )
+        };
+        assert!(!env_token_is_set("FT_DOCTOR_TOKEN_NONUTF8_D6"));
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_TOKEN_NONUTF8_D6") };
+    }
+
+    #[test]
+    fn frp_profile_problem_rejects_an_invalid_scheme() {
+        let base = match doctor_frp_profile(None) {
+            ProfileConfig::Frp(profile) => profile,
+            _ => unreachable!("doctor_frp_profile builds an frp profile"),
+        };
+        assert_eq!(frp_profile_problem(&base), None);
+        for scheme in ["http", "https"] {
+            let mut profile = base.clone();
+            profile.scheme = Some(scheme.to_string());
+            assert_eq!(frp_profile_problem(&profile), None, "{scheme}");
+        }
+        for scheme in ["ftp", "HTTP", "", "https://", "ws"] {
+            let mut profile = base.clone();
+            profile.scheme = Some(scheme.to_string());
+            let problem = frp_profile_problem(&profile)
+                .unwrap_or_else(|| panic!("scheme {scheme:?} must be a problem"));
+            assert!(problem.contains("scheme"), "got: {problem}");
+        }
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_on_an_invalid_frp_scheme() {
+        let mut frp = doctor_frp_profile(None);
+        if let ProfileConfig::Frp(profile) = &mut frp {
+            profile.scheme = Some("gopher".to_string());
+        }
+        let cfg = doctor_config(None, vec![("frd", frp)]);
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        let profile = find(&checks, "frp profile frd");
+        assert_eq!(profile.status, CheckStatus::Warn);
+        assert!(profile.detail.contains("scheme"), "got: {}", profile.detail);
+        assert!(profile.detail.contains("gopher"), "got: {}", profile.detail);
     }
 }

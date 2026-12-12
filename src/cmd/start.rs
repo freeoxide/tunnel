@@ -363,53 +363,50 @@ pub(crate) fn record_worker_pid(state: &StateDir, id: u64, worker_pid: u32) -> R
 }
 
 /// Poll the registry for the worker's published public URL, failing fast if
-/// the worker dies or the entry vanishes — the shared tail of the background
-/// flows; re-reads are mtime-gated, the death probe runs every poll.
+/// the worker dies or the entry vanishes; a registry read error tears the
+/// just-started service down and returns the error.
 pub(crate) async fn poll_for_url(
     state: &StateDir,
     id: u64,
     name: &str,
     worker_pid: u32,
 ) -> Result<()> {
-    let registry_path = state.registry_path();
-    let mut last_mtime = std::fs::metadata(&registry_path)
-        .and_then(|m| m.modified())
-        .ok();
     let deadline = Instant::now() + POLL_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
             break;
         }
 
-        let new_mtime = std::fs::metadata(&registry_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let snapshot: Option<Option<Service>> = if new_mtime != last_mtime {
-            last_mtime = new_mtime;
-            Some(Registry::load(state)?.find(&id.to_string()).cloned())
-        } else {
-            if !proc::pid_alive(worker_pid) {
-                return fail_start(state, id, name, worker_pid).await;
+        let snapshot = match Registry::load(state) {
+            Ok(reg) => reg.find(&id.to_string()).cloned(),
+            Err(e) => {
+                teardown(state, id, worker_pid, "registry read error").await;
+                return Err(e);
             }
-            None
         };
 
         match snapshot {
-            Some(Some(svc)) if svc.public_url.is_some() => {
+            Some(svc) if svc.public_url.is_some() => {
                 output::print_started(&svc);
                 return Ok(());
             }
-            Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
+            Some(svc) if !proc::pid_alive(svc.worker_pid) => {
                 return fail_start(state, id, name, worker_pid).await;
             }
-            Some(None) => {
+            Some(_) => {
+                if !proc::pid_alive(worker_pid) {
+                    return fail_start(state, id, name, worker_pid).await;
+                }
+            }
+            None => {
                 return fail_start(state, id, name, worker_pid).await;
             }
-            _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    fail_timeout(state, id, name, worker_pid).await
+    fail_timeout(state, id, name, worker_pid)
+        .await
+        .map(|never| match never {})
 }
 
 /// Group-kill the worker, remove the entry by id (bypasses the start-grace
@@ -443,7 +440,7 @@ pub(crate) async fn fail_timeout(
     id: u64,
     name: &str,
     worker_pid: u32,
-) -> Result<()> {
+) -> Result<std::convert::Infallible> {
     teardown(state, id, worker_pid, "URL timeout").await;
     let reason = last_reason(state, name);
     bail!("timed out waiting for the tunnel URL{reason}")
@@ -821,6 +818,7 @@ async fn run_foreground_inner(
             return Err(e);
         }
     };
+    crate::backend::record_tunnel_pid(&state, id, session.tunnel_pid);
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
@@ -1169,5 +1167,144 @@ mod tests {
         assert!(!super::foreground_shutdown_should_signal(
             &super::ReaderExit::ChildExited
         ));
+    }
+
+    #[cfg(unix)]
+    struct PollDecoyWorker {
+        child: std::process::Child,
+    }
+
+    #[cfg(unix)]
+    impl PollDecoyWorker {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PollDecoyWorker {
+        fn drop(&mut self) {
+            let pgid = self.child.id();
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -9 -{pgid}"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_poll_decoy_worker() -> PollDecoyWorker {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 30; done", "run-worker"])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawning decoy poll worker");
+        let decoy = PollDecoyWorker { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if crate::proc::pid_alive(decoy.pid()) {
+                return decoy;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("decoy worker {} never became probe-ready", decoy.pid());
+    }
+
+    #[cfg(unix)]
+    fn seed_poll_entry(state: &StateDir, id: u64, worker_pid: u32) {
+        seed_entry(state, id);
+        Registry::update(state, |reg| {
+            if let Some(svc) = reg.find_mut(&id.to_string()) {
+                svc.worker_pid = worker_pid;
+            }
+        })
+        .expect("record decoy worker pid");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_poll_decoy_exit(child: &mut std::process::Child) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().expect("try_wait decoy").is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.try_wait().expect("try_wait decoy").is_some()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_for_url_observes_a_url_published_without_an_mtime_change() {
+        let (_tmp, state) = fresh_state();
+        let decoy = spawn_poll_decoy_worker();
+        let id = 71;
+        seed_poll_entry(&state, id, decoy.pid());
+        let registry = state.registry_path();
+        let mtime = std::fs::metadata(&registry)
+            .expect("registry metadata")
+            .modified()
+            .expect("registry mtime");
+        Registry::update(&state, |reg| {
+            if let Some(svc) = reg.find_mut(&id.to_string()) {
+                svc.public_url = Some("https://poll.example.com".to_string());
+            }
+        })
+        .expect("publish the URL");
+        std::fs::File::options()
+            .write(true)
+            .open(&registry)
+            .expect("open registry")
+            .set_modified(mtime)
+            .expect("restore the registry mtime");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::poll_for_url(&state, id, &format!("svc-{id}"), decoy.pid()),
+        )
+        .await
+        .expect("the poll must observe the published URL promptly");
+        result.expect("the poll must succeed once the URL is published");
+        assert!(
+            entry_present(&state, id),
+            "a successful poll must leave the published entry in place"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_for_url_tears_down_the_worker_when_the_registry_is_unreadable() {
+        let (_tmp, state) = fresh_state();
+        let mut decoy = spawn_poll_decoy_worker();
+        let id = 72;
+        seed_poll_entry(&state, id, decoy.pid());
+        let registry = state.registry_path();
+        std::fs::write(&registry, b"@@garbage@@").expect("corrupt the registry");
+        std::fs::write(registry.with_extension("json.bak"), b"@@garbage@@")
+            .expect("corrupt the registry backup");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::poll_for_url(&state, id, &format!("svc-{id}"), decoy.pid()),
+        )
+        .await
+        .expect("the poll must fail promptly on an unreadable registry");
+        let err = result.expect_err("an unreadable registry must fail the poll");
+        assert!(
+            format!("{err:#}").contains("corrupted"),
+            "the read error must name the corruption: {err:#}"
+        );
+        assert!(
+            wait_for_poll_decoy_exit(&mut decoy.child),
+            "the unreadable-registry poll must tear the worker down"
+        );
     }
 }

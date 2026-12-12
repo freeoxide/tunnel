@@ -166,97 +166,57 @@ async fn run_background(
         return Err(e);
     }
 
-    let registry_path = state.registry_path();
-    let mut last_mtime = std::fs::metadata(&registry_path)
-        .and_then(|m| m.modified())
-        .ok();
+    let result = poll_for_published_service(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    let svc = result?;
+    output::print_started(&svc);
+    output::print_drop_token(&token, svc.public_url.as_deref().unwrap_or(""));
+    Ok(())
+}
+
+async fn poll_for_published_service(
+    state: &StateDir,
+    id: u64,
+    name: &str,
+    worker_pid: u32,
+) -> Result<Service> {
     let deadline = Instant::now() + POLL_TIMEOUT;
     loop {
         if Instant::now() >= deadline {
             break;
         }
 
-        let new_mtime = std::fs::metadata(&registry_path)
-            .and_then(|m| m.modified())
-            .ok();
-        let snapshot: Option<Option<Service>> = if new_mtime != last_mtime {
-            last_mtime = new_mtime;
-            match Registry::load(&state) {
-                Ok(reg) => Some(reg.find(&id.to_string()).cloned()),
-                Err(e) => {
-                    teardown(&state, id, worker_pid, "registry read error").await;
-                    if let Some(b) = &bootstrap {
-                        crate::backend::cleanup_failed_named_bootstrap(
-                            &state,
-                            &name,
-                            &resolved_bootstrap,
-                            b,
-                        )
-                        .await;
-                    }
-                    return Err(e).context("re-reading the registry during the drop start poll");
-                }
+        let snapshot = match Registry::load(state) {
+            Ok(reg) => reg.find(&id.to_string()).cloned(),
+            Err(e) => {
+                teardown(state, id, worker_pid, "registry read error").await;
+                return Err(e).context("re-reading the registry during the drop start poll");
             }
-        } else {
-            if !proc::pid_alive(worker_pid) {
-                let result = fail_start(&state, id, &name, worker_pid).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
-                }
-                return result;
-            }
-            None
         };
 
         match snapshot {
-            Some(Some(svc)) if svc.public_url.is_some() => {
-                output::print_started(&svc);
-                output::print_drop_token(&token, svc.public_url.as_deref().unwrap_or(""));
-                return Ok(());
+            Some(svc) if svc.public_url.is_some() => return Ok(svc),
+            Some(svc) if !proc::pid_alive(svc.worker_pid) => {
+                fail_start(state, id, name, worker_pid).await?;
             }
-            Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
-                let result = fail_start(&state, id, &name, worker_pid).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
+            Some(_) => {
+                if !proc::pid_alive(worker_pid) {
+                    fail_start(state, id, name, worker_pid).await?;
                 }
-                return result;
             }
-            Some(None) => {
-                let result = fail_start(&state, id, &name, worker_pid).await;
-                if let Some(b) = &bootstrap {
-                    crate::backend::cleanup_failed_named_bootstrap(
-                        &state,
-                        &name,
-                        &resolved_bootstrap,
-                        b,
-                    )
-                    .await;
-                }
-                return result;
+            None => {
+                fail_start(state, id, name, worker_pid).await?;
             }
-            _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    let result = fail_timeout(&state, id, &name, worker_pid).await;
-    if result.is_err()
-        && let Some(b) = &bootstrap
-    {
-        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
-    }
-    result
+    fail_timeout(state, id, name, worker_pid)
+        .await
+        .map(|never| match never {})
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,6 +482,7 @@ async fn run_foreground(
             return Err(e);
         }
     };
+    crate::backend::record_tunnel_pid(&state, id, session.tunnel_pid);
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
@@ -728,6 +689,155 @@ mod tests {
         assert_eq!(
             find_drop_dir_conflict(&reg, std::path::Path::new("/no/such/dir")),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    struct DropPollDecoyWorker {
+        child: std::process::Child,
+    }
+
+    #[cfg(unix)]
+    impl DropPollDecoyWorker {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DropPollDecoyWorker {
+        fn drop(&mut self) {
+            let pgid = self.child.id();
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -9 -{pgid}"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_drop_poll_decoy_worker() -> DropPollDecoyWorker {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sh")
+            .args(["-c", "while :; do sleep 30; done", "run-worker"])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawning decoy drop poll worker");
+        let decoy = DropPollDecoyWorker { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if crate::proc::pid_alive(decoy.pid()) {
+                return decoy;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("decoy worker {} never became probe-ready", decoy.pid());
+    }
+
+    #[cfg(unix)]
+    fn drop_poll_state() -> (tempfile::TempDir, StateDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().join("ft-state"));
+        state.ensure().expect("ensure state dir");
+        Registry::default()
+            .save(&state)
+            .expect("seed empty registry");
+        (tmp, state)
+    }
+
+    #[cfg(unix)]
+    fn seed_drop_poll_entry(state: &StateDir, id: u64, worker_pid: u32) {
+        Registry::update(state, |reg| {
+            let mut svc = drop_service(id, &format!("svc-{id}"), None);
+            svc.worker_pid = worker_pid;
+            reg.services.push(svc);
+        })
+        .expect("seed drop poll entry");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_drop_poll_decoy_exit(child: &mut std::process::Child) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if child.try_wait().expect("try_wait decoy").is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        child.try_wait().expect("try_wait decoy").is_some()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_for_published_service_observes_a_url_published_without_an_mtime_change() {
+        let (_tmp, state) = drop_poll_state();
+        let decoy = spawn_drop_poll_decoy_worker();
+        let id = 81;
+        seed_drop_poll_entry(&state, id, decoy.pid());
+        let registry = state.registry_path();
+        let mtime = std::fs::metadata(&registry)
+            .expect("registry metadata")
+            .modified()
+            .expect("registry mtime");
+        Registry::update(&state, |reg| {
+            if let Some(svc) = reg.find_mut(&id.to_string()) {
+                svc.public_url = Some("https://drop-poll.example.com".to_string());
+            }
+        })
+        .expect("publish the URL");
+        std::fs::File::options()
+            .write(true)
+            .open(&registry)
+            .expect("open registry")
+            .set_modified(mtime)
+            .expect("restore the registry mtime");
+
+        let svc = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::poll_for_published_service(&state, id, &format!("svc-{id}"), decoy.pid()),
+        )
+        .await
+        .expect("the poll must observe the published URL promptly")
+        .expect("the poll must return the published service");
+        assert_eq!(
+            svc.public_url.as_deref(),
+            Some("https://drop-poll.example.com")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_for_published_service_tears_down_the_worker_when_the_registry_is_unreadable() {
+        let (_tmp, state) = drop_poll_state();
+        let mut decoy = spawn_drop_poll_decoy_worker();
+        let id = 82;
+        seed_drop_poll_entry(&state, id, decoy.pid());
+        let registry = state.registry_path();
+        std::fs::write(&registry, b"@@garbage@@").expect("corrupt the registry");
+        std::fs::write(registry.with_extension("json.bak"), b"@@garbage@@")
+            .expect("corrupt the registry backup");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::poll_for_published_service(&state, id, &format!("svc-{id}"), decoy.pid()),
+        )
+        .await
+        .expect("the poll must fail promptly on an unreadable registry");
+        let err = result.expect_err("an unreadable registry must fail the poll");
+        assert!(
+            format!("{err:#}").contains("re-reading the registry during the drop start poll"),
+            "the read error must name the drop start poll: {err:#}"
+        );
+        assert!(
+            wait_for_drop_poll_decoy_exit(&mut decoy.child),
+            "the unreadable-registry poll must tear the worker down"
         );
     }
 }

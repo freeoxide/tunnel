@@ -171,22 +171,22 @@ pub async fn prepare_named_tunnel(
 pub(crate) async fn rollback_named_bootstrap(
     resolved: &ResolvedBackend,
     bootstrap: &NamedBootstrap,
-) {
+) -> bool {
     let ResolvedBackend::CloudflareNamed(p) = resolved else {
-        return;
+        return false;
     };
     let api_token = match crate::cloudflare_api::api_token_from_env(&p.api_token_env) {
         Ok(token) => token,
         Err(e) => {
             tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "cannot roll back Cloudflare tunnel");
-            return;
+            return false;
         }
     };
     let base_url = p
         .api_base_url
         .clone()
         .unwrap_or_else(|| crate::cloudflare_api::DEFAULT_API_BASE_URL.to_string());
-    if let Err(e) = crate::cloudflare_api::delete_tunnel_async(
+    match crate::cloudflare_api::delete_tunnel_async(
         base_url,
         api_token,
         p.account_id.clone(),
@@ -196,8 +196,43 @@ pub(crate) async fn rollback_named_bootstrap(
     )
     .await
     {
-        tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "failed to roll back Cloudflare tunnel");
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "failed to roll back Cloudflare tunnel");
+            false
+        }
     }
+}
+
+fn apply_rollback_ledger_decision(
+    reg: &mut Registry,
+    name: &str,
+    resolved: &ResolvedBackend,
+    bootstrap: &NamedBootstrap,
+    deleted: bool,
+) -> bool {
+    let remove_files = !reg.services.iter().any(|svc| {
+        svc.name == name && svc.cf_tunnel_id.as_deref() != Some(bootstrap.tunnel_id.as_str())
+    });
+    if deleted {
+        reg.tunnels
+            .retain(|tunnel| tunnel.cf_tunnel_id != bootstrap.tunnel_id);
+    } else if !reg
+        .tunnels
+        .iter()
+        .any(|tunnel| tunnel.cf_tunnel_id == bootstrap.tunnel_id)
+        && let ResolvedBackend::CloudflareNamed(p) = resolved
+    {
+        reg.upsert_remote_tunnel(crate::model::RemoteTunnel {
+            name: name.to_string(),
+            profile: p.profile.clone(),
+            hostname: p.hostname.clone(),
+            cf_tunnel_id: bootstrap.tunnel_id.clone(),
+            cf_zone_id: bootstrap.zone_id.clone(),
+            cf_dns_record_id: bootstrap.dns_record_id.clone(),
+        });
+    }
+    remove_files
 }
 
 pub(crate) async fn cleanup_failed_named_bootstrap(
@@ -206,18 +241,20 @@ pub(crate) async fn cleanup_failed_named_bootstrap(
     resolved: &ResolvedBackend,
     bootstrap: &NamedBootstrap,
 ) {
-    rollback_named_bootstrap(resolved, bootstrap).await;
+    let deleted = rollback_named_bootstrap(resolved, bootstrap).await;
     let mut remove_files = true;
     let _ = Registry::update(state, |reg| {
-        remove_files = !reg.services.iter().any(|svc| {
-            svc.name == name && svc.cf_tunnel_id.as_deref() != Some(bootstrap.tunnel_id.as_str())
-        });
-        reg.tunnels
-            .retain(|tunnel| tunnel.cf_tunnel_id != bootstrap.tunnel_id);
+        remove_files = apply_rollback_ledger_decision(reg, name, resolved, bootstrap, deleted);
     });
     if remove_files {
         let _ = std::fs::remove_file(state.cloudflare_token_path(name));
         let _ = std::fs::remove_file(state.cloudflare_pidfile_path(name));
+    }
+    if !deleted {
+        println!(
+            "Note: remote Cloudflare tunnel {} could not be deleted; run 'ft tunnel delete {}' to remove it.",
+            bootstrap.tunnel_id, bootstrap.tunnel_id
+        );
     }
 }
 
@@ -330,10 +367,14 @@ impl ResolvedBackend {
         match self {
             ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => None,
             ResolvedBackend::Sish(p) => p.hostname.as_ref().map(|h| format!("https://{h}")),
-            ResolvedBackend::Frp(p) => p
-                .hostname
-                .as_ref()
-                .map(|h| format!("{}://{h}", p.scheme.as_deref().unwrap_or("https"))),
+            ResolvedBackend::Frp(p) => p.hostname.as_ref().map(|h| {
+                let scheme = p
+                    .scheme
+                    .as_deref()
+                    .filter(|s| matches!(*s, "http" | "https"))
+                    .unwrap_or("https");
+                format!("{scheme}://{h}")
+            }),
         }
     }
 
@@ -416,7 +457,6 @@ pub struct TunnelSession {
     #[allow(dead_code)]
     pub ready_url: Option<String>,
     drain_tasks: Vec<tokio::task::JoinHandle<()>>,
-    watcher_tasks: Vec<tokio::task::JoinHandle<()>>,
     closing: Arc<AtomicBool>,
     cleanup_paths: Vec<PathBuf>,
 }
@@ -424,10 +464,6 @@ pub struct TunnelSession {
 impl TunnelSession {
     pub async fn shutdown(&mut self, signal_child: bool) {
         self.closing.store(true, Ordering::Release);
-        for task in self.watcher_tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
         if signal_child {
             cloudflared::shutdown(self.tunnel_pid, &mut self.child).await;
         }
@@ -539,6 +575,10 @@ pub fn resolve_backend(
                 .clone()
                 .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
             ensure!(
+                !subdomain.bytes().any(|b| b.is_ascii_uppercase()),
+                "subdomain '{subdomain}' must be lowercase"
+            );
+            ensure!(
                 is_valid_dns_label(&subdomain),
                 "subdomain '{subdomain}' is not a valid DNS label"
             );
@@ -547,6 +587,16 @@ pub fn resolve_backend(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
             );
+            if let Some(candidate) = args.hostname.as_deref() {
+                ensure!(
+                    is_valid_hostname(&candidate.to_ascii_lowercase()),
+                    "hostname '{candidate}' is not a valid hostname"
+                );
+                ensure!(
+                    candidate.eq_ignore_ascii_case(&hostname),
+                    "hostname '{candidate}' does not match sish hostname '{hostname}' for profile '{profile}'; pass --subdomain <label> to choose the subdomain label"
+                );
+            }
             ensure!(
                 config.anchor_allows_hostname(profile, kind, &hostname),
                 "hostname '{hostname}' is not anchored by profile '{profile}'"
@@ -568,34 +618,73 @@ pub fn resolve_backend(
             let ProfileConfig::Frp(p) = lookup_profile(config, profile, kind)? else {
                 bail!("profile '{profile}' is not an frp profile");
             };
-            let subdomain = match p.mode {
+            if let Some(scheme) = p.scheme.as_deref() {
+                ensure!(
+                    matches!(scheme, "http" | "https"),
+                    "frp profile '{profile}' scheme '{scheme}' must be 'http' or 'https'"
+                );
+            }
+            let (subdomain, hostname) = match p.mode {
                 FrpMode::Subdomain => {
                     let label = args
                         .subdomain
                         .clone()
                         .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
                     ensure!(
+                        !label.bytes().any(|b| b.is_ascii_uppercase()),
+                        "subdomain '{label}' must be lowercase"
+                    );
+                    ensure!(
                         is_valid_dns_label(&label),
                         "subdomain '{label}' is not a valid DNS label"
                     );
-                    Some(label)
+                    let subdomain_host = p
+                        .subdomain_host
+                        .as_deref()
+                        .filter(|host| !host.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "frp profile '{profile}' in subdomain mode requires subdomain_host; set subdomain_host in the profile"
+                            )
+                        })?;
+                    ensure!(
+                        is_valid_hostname(subdomain_host),
+                        "subdomain_host '{subdomain_host}' is not a valid hostname"
+                    );
+                    let constructed = format!("{label}.{subdomain_host}");
+                    ensure!(
+                        is_valid_hostname(&constructed),
+                        "hostname '{constructed}' is not a valid hostname"
+                    );
+                    for candidate in [args.hostname.as_deref(), p.hostname.as_deref()] {
+                        let Some(candidate) = candidate else {
+                            continue;
+                        };
+                        ensure!(
+                            is_valid_hostname(&candidate.to_ascii_lowercase()),
+                            "hostname '{candidate}' is not a valid hostname"
+                        );
+                        ensure!(
+                            candidate.eq_ignore_ascii_case(&constructed),
+                            "hostname '{candidate}' does not match frp subdomain hostname '{constructed}' for profile '{profile}'; pass --subdomain <label> to choose the subdomain label"
+                        );
+                    }
+                    (Some(label), constructed)
                 }
-                FrpMode::CustomDomains => args.subdomain.clone(),
+                FrpMode::CustomDomains => {
+                    if let Some(label) = args.subdomain.as_deref() {
+                        bail!(
+                            "--subdomain '{label}' does not apply to frp profile '{profile}' in custom-domains mode; remove --subdomain and set hostname instead"
+                        );
+                    }
+                    let hostname = args.hostname.clone().or_else(|| p.hostname.clone()).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "frp profile '{profile}' cannot derive a public hostname; set hostname/subdomain_host or pass --hostname"
+                        )
+                    })?;
+                    (None, hostname)
+                }
             };
-            let constructed = match (&p.mode, &subdomain, &p.subdomain_host) {
-                (FrpMode::Subdomain, Some(label), Some(host)) => Some(format!("{label}.{host}")),
-                _ => None,
-            };
-            let hostname = args
-                .hostname
-                .clone()
-                .or(constructed)
-                .or_else(|| p.hostname.clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "frp profile '{profile}' cannot derive a public hostname; set hostname/subdomain_host or pass --hostname"
-                    )
-                })?;
             ensure!(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
@@ -622,11 +711,20 @@ pub fn resolve_backend(
 }
 
 pub fn resolve_from_service(svc: &Service, config: &Config) -> Result<ResolvedBackend> {
+    let subdomain = match svc.profile.as_deref() {
+        Some(profile) if svc.backend == TunnelBackendKind::Frp => {
+            match config.profiles.get(profile) {
+                Some(ProfileConfig::Frp(p)) if p.mode == FrpMode::CustomDomains => None,
+                _ => svc.subdomain.clone(),
+            }
+        }
+        _ => svc.subdomain.clone(),
+    };
     let args = BackendArgs {
         backend: Some(svc.backend),
         profile: svc.profile.clone(),
         hostname: svc.hostname.clone(),
-        subdomain: svc.subdomain.clone(),
+        subdomain,
     };
     let mut resolved = resolve_backend(&args, config, &svc.name, svc.id)?;
     if let ResolvedBackend::CloudflareNamed(named) = &mut resolved {
@@ -654,6 +752,19 @@ pub(crate) fn publish_url(
     })
 }
 
+pub(crate) fn record_tunnel_pid(state: &StateDir, id: u64, tunnel_pid: Option<u32>) {
+    let Some(pid) = tunnel_pid else {
+        return;
+    };
+    if let Err(e) = Registry::update(state, |reg| {
+        if let Some(svc) = reg.find_mut(&id.to_string()) {
+            svc.tunnel_pid = Some(pid);
+        }
+    }) {
+        tracing::warn!(%e, id, tunnel_pid = pid, "failed to record tunnel pid");
+    }
+}
+
 fn announce(url: &str, sink: &DrainSink) {
     match sink {
         DrainSink::LogOnly => tracing::info!(%url, "discovered tunnel URL"),
@@ -676,21 +787,31 @@ fn publish_once(
     sink: &DrainSink,
     url: String,
     tunnel_pid: Option<u32>,
-) {
+) -> bool {
+    if closing.load(Ordering::Acquire) || found.load(Ordering::Acquire) {
+        return false;
+    }
+    if found
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     if closing.load(Ordering::Acquire) {
-        return;
+        found.store(false, Ordering::Release);
+        return false;
     }
-    if found.swap(true, Ordering::AcqRel) {
-        return;
+    match publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
+        Ok(()) => {
+            announce(&url, sink);
+            true
+        }
+        Err(e) => {
+            tracing::error!(%e, "failed to record tunnel URL");
+            found.store(false, Ordering::Release);
+            false
+        }
     }
-    if closing.load(Ordering::Acquire) {
-        return;
-    }
-    if let Err(e) = publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
-        tracing::error!(%e, "failed to record tunnel URL");
-        return;
-    }
-    announce(&url, sink);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,34 +857,6 @@ async fn drain_stream<R>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn watch_pidfile(
-    pidfile: PathBuf,
-    state: StateDir,
-    spec: TunnelSpec,
-    found: Arc<AtomicBool>,
-    closing: Arc<AtomicBool>,
-    sink: DrainSink,
-    ready_url: String,
-    tunnel_pid: Option<u32>,
-) {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let Ok(text) = tokio::fs::read_to_string(&pidfile).await else {
-            continue;
-        };
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            continue;
-        };
-        if tunnel_pid.is_none() || tunnel_pid == Some(pid) {
-            publish_once(
-                &state, &spec, &found, &closing, &sink, ready_url, tunnel_pid,
-            );
-            break;
-        }
-    }
-}
-
 pub async fn spawn_and_drain(
     state: &StateDir,
     backend: &ResolvedBackend,
@@ -789,7 +882,6 @@ pub async fn spawn_and_drain(
     let found = Arc::new(AtomicBool::new(false));
     let closing = Arc::new(AtomicBool::new(false));
     let mut drain_tasks = Vec::new();
-    let mut watcher_tasks = Vec::new();
     if let Some(out) = child.stdout.take() {
         drain_tasks.push(tokio::spawn(drain_stream(
             BufReader::new(out),
@@ -817,21 +909,9 @@ pub async fn spawn_and_drain(
         )));
     }
 
-    let fallback_url = prepared.ready_url.clone().or_else(|| backend.public_url());
-    if let Some(pidfile) = &prepared.pidfile {
-        if let Some(ready_url) = &fallback_url {
-            watcher_tasks.push(tokio::spawn(watch_pidfile(
-                pidfile.clone(),
-                state.clone(),
-                spec.clone(),
-                found.clone(),
-                closing.clone(),
-                sink.clone(),
-                ready_url.clone(),
-                tunnel_pid,
-            )));
-        }
-    } else if let Some(ready_url) = &prepared.ready_url {
+    if prepared.pidfile.is_none()
+        && let Some(ready_url) = &prepared.ready_url
+    {
         publish_once(
             state,
             spec,
@@ -848,7 +928,6 @@ pub async fn spawn_and_drain(
         tunnel_pid,
         ready_url: prepared.ready_url,
         drain_tasks,
-        watcher_tasks,
         closing,
         cleanup_paths: prepared.cleanup_paths,
     })
@@ -906,6 +985,11 @@ pub fn is_allowed_public_url(svc: &Service, config: &Config) -> Result<()> {
     } else {
         "https".to_string()
     };
+    ensure!(
+        matches!(scheme.as_str(), "http" | "https"),
+        "service '{}' has a malformed public URL (unsupported scheme '{scheme}')",
+        svc.name
+    );
     ensure!(
         url == format!("{scheme}://{hostname}"),
         "service '{}' has a malformed public URL (expected {scheme}://{hostname})",
@@ -979,6 +1063,175 @@ mod tests {
             default_backend: None,
             profiles,
         }
+    }
+
+    fn readiness_state() -> (tempfile::TempDir, StateDir) {
+        let tmp = tempfile::tempdir().expect("state dir");
+        let state = StateDir::new_at(tmp.path().to_path_buf());
+        state.ensure().expect("ensure state dir");
+        Registry::update(&state, |reg| {
+            reg.services.push(service(
+                TunnelBackendKind::CloudflareQuick,
+                None,
+                None,
+                None,
+            ));
+        })
+        .expect("seed");
+        (tmp, state)
+    }
+
+    fn readiness_spec(state: &StateDir) -> TunnelSpec {
+        TunnelSpec {
+            service_id: 1,
+            name: "svc".to_string(),
+            local_port: 3000,
+            service_dir: state.service_dir("svc"),
+            tunnel_log: state.tunnel_log("svc"),
+        }
+    }
+
+    fn published_url(state: &StateDir) -> Option<String> {
+        Registry::load(state)
+            .expect("load registry")
+            .find("1")
+            .and_then(|svc| svc.public_url.clone())
+    }
+
+    fn named_backend_for_readiness() -> ResolvedBackend {
+        ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
+            profile: "work".to_string(),
+            account_id: "acc".to_string(),
+            zone_id: "zone".to_string(),
+            hostname: "app.example.com".to_string(),
+            allowed_hostnames: Vec::new(),
+            api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
+            api_base_url: None,
+            cf_tunnel_id: Some("tid".to_string()),
+        })
+    }
+
+    async fn readiness_log_writer(state: &StateDir) -> Arc<Mutex<tokio::fs::File>> {
+        state.ensure_service_dir("svc").expect("service dir");
+        let log = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state.tunnel_log("svc"))
+            .await
+            .expect("open tunnel log");
+        Arc::new(Mutex::new(log))
+    }
+
+    #[tokio::test]
+    async fn pidfile_presence_alone_does_not_publish_until_registered_line() {
+        let (tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let log_writer = readiness_log_writer(&state).await;
+        let pidfile = tmp.path().join("cloudflared.pid");
+        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
+        assert!(
+            pidfile.exists(),
+            "the pidfile is present before registration"
+        );
+        assert_eq!(
+            published_url(&state),
+            None,
+            "pidfile presence alone must not publish a URL"
+        );
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        drain_stream(
+            BufReader::new(std::io::Cursor::new(
+                b"INF Registered tunnel connection connIndex=0\nINF Registered tunnel connection connIndex=1\n".to_vec(),
+            )),
+            named_backend_for_readiness(),
+            DrainSink::LogOnly,
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            closing.clone(),
+            Some(4242),
+            log_writer,
+        )
+        .await;
+        assert!(
+            found.load(Ordering::Acquire),
+            "the Registered line must publish"
+        );
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert!(
+            !publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://other.example.com".to_string(),
+                Some(4242),
+            ),
+            "a second publish must not replace the first"
+        );
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com"),
+            "the Registered line publishes exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_publish_does_not_latch_so_later_attempt_publishes() {
+        let (_tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let valid = std::fs::read(state.registry_path()).expect("read seeded registry");
+        let _ = std::fs::remove_file(state.registry_path().with_extension("json.bak"));
+        std::fs::write(state.registry_path(), b"not-json").expect("corrupt registry");
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        assert!(
+            !publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://app.example.com".to_string(),
+                Some(4242),
+            ),
+            "a failed registry write must not publish"
+        );
+        assert!(
+            !found.load(Ordering::Acquire),
+            "a failed registry write must not latch the publish"
+        );
+        std::fs::write(state.registry_path(), &valid).expect("restore registry");
+        assert!(
+            publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://app.example.com".to_string(),
+                Some(4242),
+            ),
+            "a later attempt must publish after a failed write"
+        );
+        assert!(found.load(Ordering::Acquire));
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            Registry::load(&state)
+                .expect("load registry")
+                .find("1")
+                .expect("entry present")
+                .tunnel_pid,
+            Some(4242)
+        );
     }
 
     #[test]
@@ -1228,5 +1481,546 @@ mod tests {
         let err = resolve_backend(&args, &cfg, "svc", 1)
             .expect_err("unanchored frp hostname must fail at resolution");
         assert!(err.to_string().contains("not anchored"), "{err}");
+    }
+
+    fn frp_subdomain_config() -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "frd-sub".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps.example.com".to_string()),
+                hostname: None,
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-sub-no-host".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: vec!["app.example.com".to_string()],
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-sub-single-label".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps".to_string()),
+                hostname: None,
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-sub-profile-host".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps.example.com".to_string()),
+                hostname: Some("api.apps.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-scheme-js".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: Some("javascript".to_string()),
+            }),
+        );
+        profiles.insert(
+            "frd-scheme-http".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: Some("http".to_string()),
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_mismatched_hostname_override() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("api.apps.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a mismatched subdomain hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("api.apps.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("an unrelated subdomain hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("other.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_accepts_a_hostname_matching_the_constructed_hostname() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("site-1.apps.example.com".to_string()),
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "site", 1).expect("matching hostname");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+        assert_eq!(resolved.subdomain(), Some("site-1"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://site-1.apps.example.com")
+        );
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("SITE-1.APPS.EXAMPLE.COM".to_string()),
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "site", 1).expect("case-insensitive match");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_mismatched_profile_hostname() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-profile-host".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a mismatched profile hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("api.apps.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_requires_subdomain_host() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-no-host".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("subdomain mode without subdomain_host must fail at resolution");
+        assert!(err.to_string().contains("subdomain_host"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_single_label_subdomain_host() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-single-label".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a single-label subdomain_host must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("subdomain_host"), "{err}");
+        assert!(message.contains("not a valid hostname"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_custom_domains_rejects_subdomain() {
+        let cfg = frp_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd".to_string()),
+            hostname: None,
+            subdomain: Some("x".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("--subdomain must fail in custom-domains mode");
+        let message = err.to_string();
+        assert!(message.contains("--subdomain"), "{err}");
+        assert!(message.contains("custom-domains"), "{err}");
+        assert!(message.contains("'x'"), "{err}");
+    }
+
+    #[test]
+    fn resolve_sish_rejects_a_mismatched_hostname_argument() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            subdomain: Some("api".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("a mismatched sish hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("other.example.com"), "{err}");
+        assert!(message.contains("api.t.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_sish_accepts_a_hostname_matching_the_constructed_hostname() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: Some("api.t.example.com".to_string()),
+            subdomain: Some("api".to_string()),
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("matching sish hostname");
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+        assert_eq!(resolved.subdomain(), Some("api"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://api.t.example.com")
+        );
+    }
+
+    #[test]
+    fn resolve_subdomain_rejects_uppercase_labels() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: None,
+            subdomain: Some("API".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("an uppercase sish label must fail at resolution");
+        assert!(err.to_string().contains("lowercase"), "{err}");
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: None,
+            subdomain: Some("API".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("an uppercase frp label must fail at resolution");
+        assert!(err.to_string().contains("lowercase"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_rejects_an_unsupported_scheme() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-scheme-js".to_string()),
+            hostname: None,
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("a javascript frp scheme must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("javascript"), "{err}");
+        assert!(message.contains("http"), "{err}");
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-scheme-http".to_string()),
+            hostname: None,
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("http scheme resolves");
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("http://app.example.com")
+        );
+    }
+
+    #[test]
+    fn frp_public_url_never_emits_an_unsupported_scheme() {
+        let mut profile = ResolvedFrp {
+            profile: "frd-scheme-js".to_string(),
+            server_addr: "frp.example.com".to_string(),
+            server_port: 7000,
+            mode: FrpMode::CustomDomains,
+            subdomain_host: None,
+            hostname: Some("app.example.com".to_string()),
+            allowed_hostnames: Vec::new(),
+            token_env: None,
+            tls_enable: None,
+            scheme: Some("javascript".to_string()),
+            subdomain: None,
+        };
+        let resolved = ResolvedBackend::Frp(profile.clone());
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://app.example.com")
+        );
+        profile.scheme = Some("http".to_string());
+        let resolved = ResolvedBackend::Frp(profile);
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("http://app.example.com")
+        );
+    }
+
+    #[test]
+    fn is_allowed_public_url_rejects_an_unsupported_frp_scheme_even_when_the_url_matches() {
+        let cfg = frp_subdomain_config();
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-scheme-js"),
+            Some("app.example.com"),
+            Some("javascript://app.example.com"),
+        );
+        let err = is_allowed_public_url(&svc, &cfg)
+            .expect_err("a javascript scheme must never be an allowed public URL");
+        assert!(err.to_string().contains("javascript"), "{err}");
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-scheme-http"),
+            Some("app.example.com"),
+            Some("http://app.example.com"),
+        );
+        assert!(is_allowed_public_url(&svc, &cfg).is_ok());
+    }
+
+    #[test]
+    fn resolve_from_service_round_trips_recorded_services() {
+        let cfg = frp_subdomain_config();
+        let mut svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-sub"),
+            Some("site-1.apps.example.com"),
+            Some("https://site-1.apps.example.com"),
+        );
+        svc.subdomain = Some("site-1".to_string());
+        let resolved = resolve_from_service(&svc, &cfg).expect("recorded frp subdomain service");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+        assert_eq!(resolved.subdomain(), Some("site-1"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://site-1.apps.example.com")
+        );
+        let cfg = frp_config();
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        let resolved =
+            resolve_from_service(&svc, &cfg).expect("recorded frp custom-domains service");
+        assert_eq!(resolved.hostname(), Some("app.example.com"));
+        assert_eq!(resolved.subdomain(), None);
+        let cfg = named_config();
+        let mut svc = service(
+            TunnelBackendKind::Sish,
+            Some("home"),
+            Some("api.t.example.com"),
+            Some("https://api.t.example.com"),
+        );
+        svc.subdomain = Some("api".to_string());
+        let resolved = resolve_from_service(&svc, &cfg).expect("recorded sish service");
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+        assert_eq!(resolved.subdomain(), Some("api"));
+    }
+
+    #[test]
+    fn resolve_from_service_drops_a_legacy_custom_domains_subdomain() {
+        let cfg = frp_config();
+        let mut svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        svc.subdomain = Some("legacy".to_string());
+        let resolved = resolve_from_service(&svc, &cfg)
+            .expect("a legacy custom-domains row must still re-resolve");
+        assert_eq!(resolved.hostname(), Some("app.example.com"));
+        assert_eq!(resolved.subdomain(), None);
+    }
+
+    fn cfboot_resolved() -> ResolvedBackend {
+        ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
+            profile: "work".to_string(),
+            account_id: "acc1".to_string(),
+            zone_id: "zone1".to_string(),
+            hostname: "app.example.com".to_string(),
+            allowed_hostnames: Vec::new(),
+            api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
+            api_base_url: None,
+            cf_tunnel_id: None,
+        })
+    }
+
+    fn cfboot_bootstrap() -> NamedBootstrap {
+        NamedBootstrap {
+            tunnel_id: "tid-1".to_string(),
+            zone_id: "zone1".to_string(),
+            dns_record_id: Some("dns-1".to_string()),
+            tunnel_token: "secret".to_string(),
+        }
+    }
+
+    fn cfboot_service(name: &str, tunnel_id: Option<&str>) -> Service {
+        Service {
+            id: 1,
+            name: name.to_string(),
+            kind: crate::model::ServiceKind::Proxy,
+            dir: None,
+            port: 3000,
+            local_url: "http://127.0.0.1:3000".to_string(),
+            public_url: None,
+            worker_pid: 0,
+            tunnel_pid: None,
+            command_pid: None,
+            static_flags: crate::model::StaticFlags::default(),
+            created_at: crate::model::now_utc(),
+            state_dir: PathBuf::from("/tmp/state"),
+            foreground: false,
+            backend: TunnelBackendKind::CloudflareNamed,
+            profile: Some("work".to_string()),
+            hostname: Some("app.example.com".to_string()),
+            subdomain: None,
+            cf_tunnel_id: tunnel_id.map(str::to_string),
+            cf_zone_id: Some("zone1".to_string()),
+            cf_dns_record_id: Some("dns-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn failed_rollback_inserts_a_ledger_row_when_none_was_reserved() {
+        let mut reg = Registry::default();
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        let row = &reg.tunnels[0];
+        assert_eq!(row.name, "app");
+        assert_eq!(row.profile, "work");
+        assert_eq!(row.hostname, "app.example.com");
+        assert_eq!(row.cf_tunnel_id, "tid-1");
+        assert_eq!(row.cf_zone_id, "zone1");
+        assert_eq!(row.cf_dns_record_id.as_deref(), Some("dns-1"));
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_existing_row_for_the_same_tunnel() {
+        let mut reg = Registry::default();
+        reg.tunnels.push(crate::model::RemoteTunnel {
+            name: "app".to_string(),
+            profile: "work".to_string(),
+            hostname: "app.example.com".to_string(),
+            cf_tunnel_id: "tid-1".to_string(),
+            cf_zone_id: "zone-old".to_string(),
+            cf_dns_record_id: Some("dns-old".to_string()),
+        });
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        assert_eq!(reg.tunnels[0].cf_zone_id, "zone-old");
+        assert_eq!(reg.tunnels[0].cf_dns_record_id.as_deref(), Some("dns-old"));
+    }
+
+    #[test]
+    fn successful_rollback_removes_only_the_matching_row() {
+        let mut reg = Registry::default();
+        for tunnel_id in ["tid-1", "tid-2"] {
+            reg.tunnels.push(crate::model::RemoteTunnel {
+                name: "app".to_string(),
+                profile: "work".to_string(),
+                hostname: "app.example.com".to_string(),
+                cf_tunnel_id: tunnel_id.to_string(),
+                cf_zone_id: "zone1".to_string(),
+                cf_dns_record_id: Some("dns-1".to_string()),
+            });
+        }
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            true,
+        );
+        assert!(remove_files);
+        let ids: Vec<&str> = reg
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.cf_tunnel_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tid-2"]);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_files_owned_by_a_newer_same_name_service() {
+        let mut reg = Registry::default();
+        reg.services.push(cfboot_service("app", Some("tid-2")));
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(!remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        assert_eq!(reg.tunnels[0].cf_tunnel_id, "tid-1");
     }
 }

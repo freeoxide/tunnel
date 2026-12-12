@@ -304,6 +304,10 @@ fn has_dot_segment(decoded: &str) -> bool {
         .any(|seg| seg.starts_with('.'))
 }
 
+fn decoded_path_is_refused(decoded: &str) -> bool {
+    decoded.contains('\\') || has_dot_segment(decoded)
+}
+
 // Rebuild the target under `root` exactly the way ServeDir resolves it;
 // one shared builder so every guard decides on the same candidate.
 fn candidate_path(root: &Path, decoded: &str) -> PathBuf {
@@ -317,8 +321,8 @@ fn candidate_path(root: &Path, decoded: &str) -> PathBuf {
 }
 
 /// Confinement guard (normative site — `drop_server` shares it verbatim):
-/// dot segments, undecodable paths, and canonicalize misses 404; the resolved
-/// target (symlinks followed) must stay under `root`. A TOCTOU window remains.
+/// dot segments, backslashes, undecodable paths, and canonicalize misses 404;
+/// the resolved target (symlinks followed) must stay under `root`. A TOCTOU window remains.
 pub(crate) async fn confine(
     State(root): State<PathBuf>,
     mut request: Request,
@@ -333,7 +337,7 @@ pub(crate) async fn confine(
         Ok(s) => s,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    if has_dot_segment(&decoded) {
+    if decoded_path_is_refused(&decoded) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let candidate = candidate_path(&root, &decoded);
@@ -377,6 +381,15 @@ fn escapes_root(path: &Path, root: &Path) -> bool {
     }
 }
 
+fn resolve_regular_file_under(path: &Path, root: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+}
+
+fn exists_on_disk(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let raw = request.uri().path().to_owned();
@@ -391,17 +404,16 @@ async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next)
         // Undecodable paths were refused by confine; never rewrite them.
         Err(_) => return response,
     };
-    if has_dot_segment(&decoded) {
+    if decoded_path_is_refused(&decoded) {
         return response;
     }
     let candidate = candidate_path(&root, &decoded);
     let shell = tokio::task::spawn_blocking(move || {
-        // Resolves to something: its 404 was deliberate, not a miss to
-        // paper over.
-        if std::fs::canonicalize(&candidate).is_ok() {
+        if exists_on_disk(&candidate) {
             return None;
         }
-        std::fs::read(root.join("index.html")).ok()
+        let resolved = resolve_regular_file_under(&root.join("index.html"), &root)?;
+        std::fs::read(resolved).ok()
     })
     .await
     .unwrap_or(None);
@@ -539,6 +551,17 @@ mod confinement_tests {
     }
 
     #[test]
+    fn refused_decoded_paths_include_backslashes_and_dot_segments() {
+        assert!(super::decoded_path_is_refused("/sub\\.env"));
+        assert!(super::decoded_path_is_refused("/sub\\.git\\config"));
+        assert!(super::decoded_path_is_refused("/..\\etc\\passwd"));
+        assert!(super::decoded_path_is_refused("/.env"));
+        assert!(!super::decoded_path_is_refused("/index.html"));
+        assert!(!super::decoded_path_is_refused("/a/b.txt"));
+        assert!(!super::decoded_path_is_refused("/"));
+    }
+
+    #[test]
     fn confine_blocking_reports_the_target_kind() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("d")).expect("mkdir");
@@ -611,6 +634,34 @@ mod http_confinement_tests {
             r.oneshot(req("/.git/config")).await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn backslash_encoded_dotfiles_are_denied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("sub").join(".git")).expect("mkdir");
+        std::fs::write(dir.path().join("sub").join(".env"), "SECRET=1").expect("write");
+        std::fs::write(
+            dir.path().join("sub").join(".git").join("config"),
+            "GITSECRET",
+        )
+        .expect("write");
+
+        for uri in ["/sub%5C.env", "/sub%5C.git%5Cconfig", "/..%5Cetc%5Cpasswd"] {
+            let resp = plain_router(dir.path().to_path_buf())
+                .oneshot(req(uri))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body");
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(
+                !body.contains("SECRET") && !body.contains("GITSECRET"),
+                "{uri} must not serve dotfile contents: {body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1386,6 +1437,67 @@ mod origin_flags_tests {
             .expect("oneshot");
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_ne!(body_of(resp).await, "SHELL");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spa_missing_route_stays_404_when_the_root_index_escapes() {
+        use std::os::unix::fs::symlink;
+        let dir = spa_dir();
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("secret"), "ESCAPED-SENTINEL").expect("write");
+        std::fs::remove_file(dir.path().join("index.html")).expect("remove shell");
+        symlink(outside.path().join("secret"), dir.path().join("index.html")).expect("symlink");
+
+        let app = flagged_router(dir.path(), true, false, None);
+        for uri in ["/missing-route", "/"] {
+            let resp = app.clone().oneshot(req("GET", uri)).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            let body = body_of(resp).await;
+            assert!(
+                !body.contains("ESCAPED-SENTINEL"),
+                "{uri} must not serve the escaping index: {body}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spa_dangling_symlink_keeps_its_404() {
+        use std::os::unix::fs::symlink;
+        let dir = spa_dir();
+        symlink("never-planted.js", dir.path().join("assets.js")).expect("symlink");
+
+        let resp = flagged_router(dir.path(), true, false, None)
+            .oneshot(req("GET", "/assets.js"))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_ne!(body_of(resp).await, "SHELL", "a dangling path is no miss");
+    }
+
+    #[tokio::test]
+    async fn spa_never_rewrites_a_backslash_path_to_the_shell() {
+        let dir = spa_dir();
+        std::fs::create_dir_all(dir.path().join("sub").join(".git")).expect("mkdir");
+        std::fs::write(dir.path().join("sub").join(".env"), "SECRET=1").expect("write");
+        std::fs::write(
+            dir.path().join("sub").join(".git").join("config"),
+            "GITSECRET",
+        )
+        .expect("write");
+
+        let app = flagged_router(dir.path(), true, false, None);
+        for uri in ["/sub%5C.env", "/sub%5C.git%5Cconfig", "/..%5Cetc%5Cpasswd"] {
+            let resp = app.clone().oneshot(req("GET", uri)).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            let body = body_of(resp).await;
+            assert_ne!(body, "SHELL", "{uri} must never be answered with the shell");
+            assert!(
+                !body.contains("SECRET") && !body.contains("GITSECRET"),
+                "{uri} must not serve dotfile contents: {body}"
+            );
+        }
     }
 
     #[tokio::test]

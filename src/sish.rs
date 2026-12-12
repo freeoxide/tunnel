@@ -42,11 +42,16 @@ pub fn build_args(profile: &ResolvedSish, local_port: u16) -> Result<Vec<String>
         validate_field(subdomain, "subdomain")?;
     }
     if let Some(identity_file) = profile.identity_file.as_deref() {
-        ensure!(!identity_file.is_empty(), "invalid sish identity_file");
         ensure!(
-            !identity_file
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control()),
+            !identity_file.trim().is_empty(),
+            "invalid sish identity_file"
+        );
+        ensure!(
+            !identity_file.starts_with('-'),
+            "invalid sish identity_file"
+        );
+        ensure!(
+            !identity_file.chars().any(|c| c.is_control()),
             "invalid sish identity_file"
         );
     }
@@ -292,5 +297,50 @@ mod tests {
             ),
             LineVerdict::Ready("https://app.example.com".to_string())
         );
+    }
+
+    #[test]
+    fn build_args_accepts_an_identity_file_path_with_spaces() {
+        let mut p = profile();
+        p.identity_file = Some("C:\\Users\\Jane Doe\\.ssh\\id_ed25519".to_string());
+        let args = build_args(&p, 8080).expect("build args with a spaced identity file");
+        let flag_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "-i")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(flag_positions.len(), 1, "{args:?}");
+        assert_eq!(
+            args[flag_positions[0] + 1],
+            "C:\\Users\\Jane Doe\\.ssh\\id_ed25519",
+            "{args:?}"
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.as_str() == "C:\\Users\\Jane Doe\\.ssh\\id_ed25519")
+                .count(),
+            1,
+            "{args:?}"
+        );
+        let mut p = profile();
+        p.identity_file = Some("-evil".to_string());
+        assert!(build_args(&p, 8080).is_err());
+        let mut p = profile();
+        p.identity_file = Some("/tmp/id\n-ed25519".to_string());
+        assert!(build_args(&p, 8080).is_err());
+        let mut p = profile();
+        p.identity_file = Some("/tmp/id\t-ed25519".to_string());
+        assert!(build_args(&p, 8080).is_err());
+        let mut p = profile();
+        p.identity_file = Some(String::new());
+        assert!(build_args(&p, 8080).is_err());
+    }
+
+    #[test]
+    fn build_args_rejects_a_whitespace_only_identity_file() {
+        let mut p = profile();
+        p.identity_file = Some("   ".to_string());
+        assert!(build_args(&p, 8080).is_err());
     }
 }
