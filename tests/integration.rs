@@ -5257,6 +5257,141 @@ fn named_foreground_sigterm_then_tunnel_delete_removes_the_remote_tunnel() {
     );
 }
 
+const READY_PIDFILE_THEN_DIE_CLOUDFLARED: &str = r#"#!/bin/sh
+pidfile=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--pidfile" ]; then pidfile="$a"; fi
+  prev="$a"
+done
+printf "%s\n" "$$" > "$pidfile"
+sleep 1
+exit 1
+"#;
+
+const READY_DELAYED_REGISTERING_CLOUDFLARED: &str = r#"#!/bin/sh
+pidfile=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--pidfile" ]; then pidfile="$a"; fi
+  prev="$a"
+done
+printf "%s\n" "$$" > "$pidfile"
+sleep 2
+echo "INF Registered tunnel connection connIndex=0"
+exec sleep 300
+"#;
+
+#[test]
+fn named_pidfile_without_registration_fails_start_and_rolls_back_remote_tunnel() {
+    let env = named_test_env();
+    let bin_dir = env.dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, READY_PIDFILE_THEN_DIE_CLOUDFLARED);
+    let (ok_start, out_start) = start_named_test_service(&env, "ready-pidfile-die");
+    assert!(
+        !ok_start,
+        "a named tunnel that never registers must fail the start: {out_start}"
+    );
+    assert!(
+        !out_start.contains("Started"),
+        "a pidfile alone must not announce a started service: {out_start}"
+    );
+    assert_dns_then_tunnel_deleted(&env);
+    let registry_after = fs::read_to_string(registry_path(env.dir.path())).unwrap_or_default();
+    assert!(
+        !registry_after.contains("ready-pidfile-die"),
+        "no service entry may be left behind: {registry_after}"
+    );
+    assert!(
+        !registry_after.contains("tid-123") && !registry_after.contains("\"tunnels\""),
+        "rollback must leave no ledger entry: {registry_after}"
+    );
+    assert!(
+        !env.service_dir("ready-pidfile-die")
+            .join("cloudflare-token")
+            .exists(),
+        "rollback must remove the token file"
+    );
+}
+
+#[test]
+fn named_registry_records_tunnel_pid_before_public_url_and_kill_reaps_it() {
+    let env = named_test_env();
+    let bin_dir = env.dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, READY_DELAYED_REGISTERING_CLOUDFLARED);
+    let site_arg = env.site_dir.to_string_lossy().into_owned();
+    let child = Command::new(ft_bin())
+        .args([
+            site_arg.as_str(),
+            "--name",
+            "ready-pid-svc",
+            "--backend",
+            "cloudflare-named",
+            "--profile",
+            "work",
+        ])
+        .env("XDG_STATE_HOME", env.dir.path())
+        .env("RUST_LOG", "")
+        .env("PATH", &env.path_env)
+        .env("FT_CONFIG", &env.config_arg)
+        .env("FT_CLOUDFLARE_TOKEN", "test-api-token-123")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn named ft start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut early_tunnel_pid = 0u32;
+    let mut early_body = String::new();
+    while std::time::Instant::now() < deadline {
+        if let Ok(body) = fs::read_to_string(registry_path(env.dir.path())) {
+            let pid = service_pid_field(&body, "ready-pid-svc", "tunnel_pid");
+            if pid > 0 && !body.contains("\"public_url\":\"https://app.example.com\"") {
+                early_tunnel_pid = pid;
+                early_body = body;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let early_alive = early_tunnel_pid > 0 && process_alive_zombie_aware(early_tunnel_pid);
+    let output = child.wait_with_output().expect("wait for named start");
+    let ok_start = output.status.success();
+    let mut out_start = String::from_utf8_lossy(&output.stdout).into_owned();
+    out_start.push_str(&String::from_utf8_lossy(&output.stderr));
+    let pidfile_pid = fs::read_to_string(env.service_dir("ready-pid-svc").join("cloudflared.pid"))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let (ok_kill, out_kill) = run_ft(env.dir.path(), &["kill", "ready-pid-svc"]);
+    let tunnel_dead_after_kill = early_tunnel_pid > 0 && wait_for_process_death(early_tunnel_pid);
+
+    assert!(
+        early_tunnel_pid > 0,
+        "registry must carry tunnel_pid before public_url appears, last body: {early_body}"
+    );
+    assert_eq!(
+        early_tunnel_pid, pidfile_pid,
+        "recorded tunnel_pid must be the live fake cloudflared pid from its pidfile"
+    );
+    assert!(
+        early_alive,
+        "the recorded tunnel pid {early_tunnel_pid} must be live before the URL lands"
+    );
+    assert!(ok_start, "delayed named start must succeed: {out_start}");
+    assert!(
+        out_start.contains("Public:  https://app.example.com"),
+        "expected the named public URL once registration lands: {out_start}"
+    );
+    assert!(ok_kill, "`ft kill` failed: {out_kill}");
+    assert!(
+        tunnel_dead_after_kill,
+        "ft kill must leave no tunnel process {early_tunnel_pid}"
+    );
+}
+
 #[test]
 fn named_worker_death_rolls_back_dns_and_tunnel_and_leaves_no_ledger_or_token() {
     let env = named_test_env();

@@ -707,6 +707,22 @@ pub(crate) fn publish_url(
     })
 }
 
+pub(crate) fn record_tunnel_pid(state: &StateDir, id: u64, tunnel_pid: Option<u32>) {
+    let Some(pid) = tunnel_pid else {
+        return;
+    };
+    if let Err(e) = Registry::update(state, |reg| {
+        if let Some(svc) = reg.find_mut(&id.to_string()) {
+            svc.tunnel_pid = Some(pid);
+        }
+    }) {
+        tracing::warn!(%e, id, tunnel_pid = pid, "failed to record tunnel pid");
+    }
+}
+
+const PIDFILE_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+const PIDFILE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn announce(url: &str, sink: &DrainSink) {
     match sink {
         DrainSink::LogOnly => tracing::info!(%url, "discovered tunnel URL"),
@@ -729,21 +745,31 @@ fn publish_once(
     sink: &DrainSink,
     url: String,
     tunnel_pid: Option<u32>,
-) {
+) -> bool {
+    if closing.load(Ordering::Acquire) || found.load(Ordering::Acquire) {
+        return false;
+    }
+    if found
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     if closing.load(Ordering::Acquire) {
-        return;
+        found.store(false, Ordering::Release);
+        return false;
     }
-    if found.swap(true, Ordering::AcqRel) {
-        return;
+    match publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
+        Ok(()) => {
+            announce(&url, sink);
+            true
+        }
+        Err(e) => {
+            tracing::error!(%e, "failed to record tunnel URL");
+            found.store(false, Ordering::Release);
+            false
+        }
     }
-    if closing.load(Ordering::Acquire) {
-        return;
-    }
-    if let Err(e) = publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
-        tracing::error!(%e, "failed to record tunnel URL");
-        return;
-    }
-    announce(&url, sink);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,21 +825,34 @@ async fn watch_pidfile(
     sink: DrainSink,
     ready_url: String,
     tunnel_pid: Option<u32>,
+    fallback_delay: std::time::Duration,
+    is_child_alive: Arc<dyn Fn() -> bool + Send + Sync>,
 ) {
+    let deadline = tokio::time::Instant::now() + fallback_delay;
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let Ok(text) = tokio::fs::read_to_string(&pidfile).await else {
-            continue;
-        };
-        let Ok(pid) = text.trim().parse::<u32>() else {
-            continue;
-        };
-        if tunnel_pid.is_none() || tunnel_pid == Some(pid) {
-            publish_once(
-                &state, &spec, &found, &closing, &sink, ready_url, tunnel_pid,
-            );
+        if closing.load(Ordering::Acquire) || found.load(Ordering::Acquire) || !is_child_alive() {
             break;
         }
+        if tokio::time::Instant::now() >= deadline
+            && let Ok(text) = tokio::fs::read_to_string(&pidfile).await
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && (tunnel_pid.is_none() || tunnel_pid == Some(pid))
+            && is_child_alive()
+        {
+            publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &sink,
+                ready_url.clone(),
+                tunnel_pid.or(Some(pid)),
+            );
+            if found.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        tokio::time::sleep(PIDFILE_POLL_INTERVAL).await;
     }
 }
 
@@ -882,6 +921,8 @@ pub async fn spawn_and_drain(
                 sink.clone(),
                 ready_url.clone(),
                 tunnel_pid,
+                PIDFILE_FALLBACK_DELAY,
+                Arc::new(move || tunnel_pid.is_none_or(crate::proc::process_exists)),
             )));
         }
     } else if let Some(ready_url) = &prepared.ready_url {
@@ -1037,6 +1078,296 @@ mod tests {
             default_backend: None,
             profiles,
         }
+    }
+
+    fn readiness_state() -> (tempfile::TempDir, StateDir) {
+        let tmp = tempfile::tempdir().expect("state dir");
+        let state = StateDir::new_at(tmp.path().to_path_buf());
+        state.ensure().expect("ensure state dir");
+        Registry::update(&state, |reg| {
+            reg.services.push(service(
+                TunnelBackendKind::CloudflareQuick,
+                None,
+                None,
+                None,
+            ));
+        })
+        .expect("seed");
+        (tmp, state)
+    }
+
+    fn readiness_spec(state: &StateDir) -> TunnelSpec {
+        TunnelSpec {
+            service_id: 1,
+            name: "svc".to_string(),
+            local_port: 3000,
+            service_dir: state.service_dir("svc"),
+            tunnel_log: state.tunnel_log("svc"),
+        }
+    }
+
+    fn published_url(state: &StateDir) -> Option<String> {
+        Registry::load(state)
+            .expect("load registry")
+            .find("1")
+            .and_then(|svc| svc.public_url.clone())
+    }
+
+    fn named_backend_for_readiness() -> ResolvedBackend {
+        ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
+            profile: "work".to_string(),
+            account_id: "acc".to_string(),
+            zone_id: "zone".to_string(),
+            hostname: "app.example.com".to_string(),
+            allowed_hostnames: Vec::new(),
+            api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
+            api_base_url: None,
+            cf_tunnel_id: Some("tid".to_string()),
+        })
+    }
+
+    async fn readiness_log_writer(state: &StateDir) -> Arc<Mutex<tokio::fs::File>> {
+        state.ensure_service_dir("svc").expect("service dir");
+        let log = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state.tunnel_log("svc"))
+            .await
+            .expect("open tunnel log");
+        Arc::new(Mutex::new(log))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pidfile_presence_alone_does_not_publish_until_registered_line() {
+        assert!(
+            PIDFILE_FALLBACK_DELAY >= std::time::Duration::from_secs(20),
+            "pidfile fallback must wait at least twenty seconds"
+        );
+        let (tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let log_writer = readiness_log_writer(&state).await;
+        let pidfile = tmp.path().join("cloudflared.pid");
+        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_watcher = alive.clone();
+        let mut watcher = tokio::spawn(watch_pidfile(
+            pidfile,
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            closing.clone(),
+            DrainSink::LogOnly,
+            "https://app.example.com".to_string(),
+            Some(4242),
+            PIDFILE_FALLBACK_DELAY,
+            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
+        ));
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !found.load(Ordering::Acquire),
+            "pidfile presence alone must not latch publish"
+        );
+        assert_eq!(
+            published_url(&state),
+            None,
+            "pidfile presence alone must not publish a URL"
+        );
+        drain_stream(
+            BufReader::new(std::io::Cursor::new(
+                b"INF Registered tunnel connection connIndex=0\nINF Registered tunnel connection connIndex=1\n".to_vec(),
+            )),
+            named_backend_for_readiness(),
+            DrainSink::LogOnly,
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            closing.clone(),
+            Some(4242),
+            log_writer,
+        )
+        .await;
+        assert!(
+            found.load(Ordering::Acquire),
+            "the Registered line must publish"
+        );
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com")
+        );
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut watcher).await;
+        assert!(
+            stopped.is_ok(),
+            "watcher must stop once the URL is published"
+        );
+        assert!(
+            !publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://other.example.com".to_string(),
+                Some(4242),
+            ),
+            "a second publish must not replace the first"
+        );
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com"),
+            "the Registered line publishes exactly once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pidfile_fallback_fires_only_after_the_delay_while_child_alive() {
+        let (tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let pidfile = tmp.path().join("cloudflared.pid");
+        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_watcher = alive.clone();
+        let watcher = tokio::spawn(watch_pidfile(
+            pidfile,
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            closing.clone(),
+            DrainSink::LogOnly,
+            "https://app.example.com".to_string(),
+            Some(4242),
+            PIDFILE_FALLBACK_DELAY,
+            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
+        ));
+        tokio::time::advance(PIDFILE_FALLBACK_DELAY - std::time::Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            published_url(&state),
+            None,
+            "fallback must not fire before its delay elapses"
+        );
+        assert!(!watcher.is_finished(), "watcher must keep watching");
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let _ = watcher.await;
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert!(found.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watcher_stops_on_child_exit_and_on_closing_without_publishing() {
+        let (tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let pidfile = tmp.path().join("cloudflared.pid");
+        std::fs::write(&pidfile, "4242\n").expect("write pidfile");
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_watcher = alive.clone();
+        let mut watcher = tokio::spawn(watch_pidfile(
+            pidfile.clone(),
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            closing.clone(),
+            DrainSink::LogOnly,
+            "https://app.example.com".to_string(),
+            Some(4242),
+            PIDFILE_FALLBACK_DELAY,
+            Arc::new(move || alive_for_watcher.load(Ordering::Acquire)),
+        ));
+        alive.store(false, Ordering::Release);
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), &mut watcher).await;
+        assert!(stopped.is_ok(), "watcher must stop when the child exits");
+        tokio::time::advance(PIDFILE_FALLBACK_DELAY + std::time::Duration::from_secs(10)).await;
+        assert_eq!(
+            published_url(&state),
+            None,
+            "an exited child must not publish via the fallback"
+        );
+        let closing_watcher = Arc::new(AtomicBool::new(true));
+        let alive_again = Arc::new(AtomicBool::new(true));
+        let alive_for_second = alive_again.clone();
+        let mut second = tokio::spawn(watch_pidfile(
+            pidfile,
+            state.clone(),
+            spec,
+            found.clone(),
+            closing_watcher,
+            DrainSink::LogOnly,
+            "https://app.example.com".to_string(),
+            Some(4242),
+            PIDFILE_FALLBACK_DELAY,
+            Arc::new(move || alive_for_second.load(Ordering::Acquire)),
+        ));
+        let stopped_second =
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut second).await;
+        assert!(stopped_second.is_ok(), "watcher must stop on closing");
+        assert!(!found.load(Ordering::Acquire));
+        assert_eq!(published_url(&state), None);
+    }
+
+    #[tokio::test]
+    async fn failed_publish_does_not_latch_so_later_attempt_publishes() {
+        let (_tmp, state) = readiness_state();
+        let spec = readiness_spec(&state);
+        let valid = std::fs::read(state.registry_path()).expect("read seeded registry");
+        let _ = std::fs::remove_file(state.registry_path().with_extension("json.bak"));
+        std::fs::write(state.registry_path(), b"not-json").expect("corrupt registry");
+        let found = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
+        assert!(
+            !publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://app.example.com".to_string(),
+                Some(4242),
+            ),
+            "a failed registry write must not publish"
+        );
+        assert!(
+            !found.load(Ordering::Acquire),
+            "a failed registry write must not latch the publish"
+        );
+        std::fs::write(state.registry_path(), &valid).expect("restore registry");
+        assert!(
+            publish_once(
+                &state,
+                &spec,
+                &found,
+                &closing,
+                &DrainSink::LogOnly,
+                "https://app.example.com".to_string(),
+                Some(4242),
+            ),
+            "a later attempt must publish after a failed write"
+        );
+        assert!(found.load(Ordering::Acquire));
+        assert_eq!(
+            published_url(&state).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            Registry::load(&state)
+                .expect("load registry")
+                .find("1")
+                .expect("entry present")
+                .tunnel_pid,
+            Some(4242)
+        );
     }
 
     #[test]

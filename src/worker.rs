@@ -339,6 +339,7 @@ pub async fn run(
             }
         };
     let tunnel_pid = session.tunnel_pid;
+    crate::backend::record_tunnel_pid(&state, id, tunnel_pid);
     tracing::info!(?tunnel_pid, "cloudflared tunnel spawned");
 
     #[cfg(unix)]
@@ -944,6 +945,39 @@ mod tests {
             tokio::net::TcpStream::connect(addr).await.is_err(),
             "fail_cleanup must stop the origin so its port refuses connections"
         );
+    }
+
+    #[test]
+    fn record_tunnel_pid_persists_pid_without_a_public_url() {
+        let tmp = tempdir().expect("state dir");
+        let state = StateDir::new_at(tmp.path().to_path_buf());
+        state.ensure().expect("ensure state dir");
+        Registry::update(&state, |reg| {
+            reg.services.push(seed_service(31, "svc"));
+        })
+        .expect("seed");
+
+        crate::backend::record_tunnel_pid(&state, 31, Some(4242));
+
+        let reg = Registry::load(&state).expect("load");
+        let svc = reg.find("31").expect("entry present");
+        assert_eq!(svc.tunnel_pid, Some(4242));
+        assert_eq!(
+            svc.public_url, None,
+            "recording the tunnel pid must not invent a public URL"
+        );
+
+        crate::backend::record_tunnel_pid(&state, 31, None);
+        let reg = Registry::load(&state).expect("load");
+        assert_eq!(
+            reg.find("31").expect("entry present").tunnel_pid,
+            Some(4242),
+            "a missing pid must not clobber the recorded tunnel pid"
+        );
+
+        crate::backend::record_tunnel_pid(&state, 404, Some(99));
+        let reg = Registry::load(&state).expect("load");
+        assert!(reg.find("404").is_none(), "no stray entry created");
     }
 }
 

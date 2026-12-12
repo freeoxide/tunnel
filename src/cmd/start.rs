@@ -816,6 +816,7 @@ async fn run_foreground_inner(
             return Err(e);
         }
     };
+    crate::backend::record_tunnel_pid(&state, id, session.tunnel_pid);
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
