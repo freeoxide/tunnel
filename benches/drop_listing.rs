@@ -8,6 +8,8 @@
 mod backend;
 #[path = "../src/cli.rs"]
 mod cli;
+#[path = "../src/cloudflare_api.rs"]
+mod cloudflare_api;
 #[path = "../src/cloudflared.rs"]
 mod cloudflared;
 #[path = "../src/cmd/mod.rs"]

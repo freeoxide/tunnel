@@ -11,6 +11,7 @@ pub mod prune;
 pub mod run;
 pub mod sanitize;
 pub mod start;
+pub mod tunnel;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -86,6 +87,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 | Command::Open { .. }
                 | Command::Prune
                 | Command::Sanitize
+                | Command::Tunnel { .. }
         )
     ) {
         crate::output::reset_sigpipe();
@@ -128,10 +130,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             backend,
         }) => drop::run(dir, port, name, foreground, token, max_size, backend).await,
         Some(Command::Tunnel { action }) => match action {
-            TunnelCommand::Delete { target } => {
-                let _ = target;
-                bail!("`ft tunnel delete` is not yet implemented")
-            }
+            TunnelCommand::Delete { target } => tunnel::run(target).await,
         },
         Some(Command::Sanitize) => sanitize::run().await,
         Some(Command::RunWorker {

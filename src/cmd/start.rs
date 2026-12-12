@@ -180,11 +180,17 @@ async fn run_background(
 
     let config = Config::load_default()?;
     let provisional = name.clone().unwrap_or_else(|| name::generate_name(dir));
-    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name) = reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match reserve_entry(
         &state,
         ServiceKind::Static,
         Some(dir),
@@ -196,7 +202,24 @@ async fn run_background(
         static_flags,
         &backend_args,
         &config,
-    )?;
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        remove_reservation(&state, id);
+        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     let worker_pid = match spawn::spawn_worker(id, &name, Some(dir), port) {
         Ok(pid) => pid,
@@ -226,6 +249,7 @@ pub(crate) fn reserve_entry(
     static_flags: StaticFlags,
     backend_args: &BackendArgs,
     config: &Config,
+    bootstrap: Option<crate::backend::NamedBootstrap>,
 ) -> Result<(u64, String)> {
     Registry::update(state, |reg| -> Result<(u64, String)> {
         let name = match &name {
@@ -258,15 +282,21 @@ pub(crate) fn reserve_entry(
             profile: resolved.profile().map(str::to_string),
             hostname: resolved.hostname().map(str::to_string),
             subdomain: resolved.subdomain().map(str::to_string),
-            cf_tunnel_id: match &resolved {
-                crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
-                _ => None,
-            },
-            cf_zone_id: match &resolved {
-                crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
-                _ => None,
-            },
-            cf_dns_record_id: None,
+            cf_tunnel_id: bootstrap
+                .as_ref()
+                .map(|b| b.tunnel_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
+                    _ => None,
+                }),
+            cf_zone_id: bootstrap
+                .as_ref()
+                .map(|b| b.zone_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
+                    _ => None,
+                }),
+            cf_dns_record_id: bootstrap.and_then(|b| b.dns_record_id.clone()),
         });
         Ok((id, name))
     })?
@@ -534,10 +564,15 @@ async fn run_foreground_inner(
     };
     let config = Config::load_default()?;
     let provisional = name.clone().unwrap_or_else(|| base.clone());
-    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
     // The foreground entry records our own pid so `ft kill` signals this
     // single pid, never the group (which includes the operator's shell).
-    let (id, name) = reserve_entry(
+    let (id, name) = match reserve_entry(
         &state,
         kind,
         dir,
@@ -549,9 +584,25 @@ async fn run_foreground_inner(
         static_flags.clone(),
         &backend_args,
         &config,
-    )?;
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+            }
+            return Err(e);
+        }
+    };
 
     let _entry = EntryGuard::new(state.clone(), id);
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     #[cfg(unix)]
     let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

@@ -57,12 +57,10 @@ impl StateDir {
         self.service_dir(name).join("tunnel.log")
     }
 
-    #[allow(dead_code)]
     pub fn cloudflare_token_path(&self, name: &str) -> PathBuf {
         self.service_dir(name).join("cloudflare-token")
     }
 
-    #[allow(dead_code)]
     pub fn cloudflare_pidfile_path(&self, name: &str) -> PathBuf {
         self.service_dir(name).join("cloudflared.pid")
     }

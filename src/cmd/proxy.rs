@@ -35,11 +35,17 @@ async fn run_background(port: u16, name: Option<String>, backend_args: BackendAr
 
     let config = Config::load_default()?;
     let provisional = name.clone().unwrap_or_else(|| format!("proxy-{port}"));
-    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name) = start::reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match start::reserve_entry(
         &state,
         ServiceKind::Proxy,
         None,
@@ -51,7 +57,24 @@ async fn run_background(port: u16, name: Option<String>, backend_args: BackendAr
         Default::default(),
         &backend_args,
         &config,
-    )?;
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        start::remove_reservation(&state, id);
+        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     let worker_pid = match spawn::spawn_worker(id, &name, None, port) {
         Ok(pid) => pid,

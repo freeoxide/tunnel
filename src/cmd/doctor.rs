@@ -1,8 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::PROBE_TIMEOUT;
+use crate::config::{Config, ProfileConfig};
 use crate::error::Result;
-use crate::model::{Registry, Service, ServiceKind, ServiceStatus};
+use crate::model::{Registry, Service, ServiceKind, ServiceStatus, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -58,9 +59,11 @@ pub async fn run() -> Result<()> {
     let state = StateDir::new()?;
 
     let mut checks = vec![cloudflared_check()];
+    let mut named_services: Vec<Service> = Vec::new();
 
     match Registry::load(&state) {
         Ok(reg) => {
+            named_services = reg.services.clone();
             let probes: Vec<_> = reg
                 .services
                 .iter()
@@ -84,6 +87,18 @@ pub async fn run() -> Result<()> {
                  command is blocked",
                 state.registry_path().display()
             )),
+        }),
+    }
+
+    match Config::load_default() {
+        Ok(config) => checks.extend(cloudflare_named_checks(&config, &named_services)),
+        Err(e) => checks.push(Check {
+            name: "cloudflare-named".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("config cannot be loaded ({e})"),
+            hint: Some(
+                "repair the config file so cloudflare-named profiles can be resolved".to_string(),
+            ),
         }),
     }
 
@@ -128,6 +143,138 @@ fn cloudflared_check() -> Check {
     }
 }
 
+pub(crate) fn cloudflare_named_checks(config: &Config, services: &[Service]) -> Vec<Check> {
+    let named_services: Vec<&Service> = services
+        .iter()
+        .filter(|svc| svc.backend == TunnelBackendKind::CloudflareNamed)
+        .collect();
+    let default_profile = config.default_backend.as_deref().filter(|value| {
+        matches!(
+            config.profiles.get(*value),
+            Some(ProfileConfig::CloudflareNamed(_))
+        )
+    });
+    let default_is_named_kind = config.default_backend.as_deref() == Some("cloudflare-named");
+    if named_services.is_empty() && default_profile.is_none() && !default_is_named_kind {
+        return Vec::new();
+    }
+    let mut checks = Vec::new();
+    let mut profiles: Vec<String> = Vec::new();
+    for svc in &named_services {
+        if let Some(profile) = &svc.profile
+            && !profiles.contains(profile)
+        {
+            profiles.push(profile.clone());
+        }
+    }
+    if let Some(profile) = default_profile
+        && !profiles.iter().any(|existing| existing == profile)
+    {
+        profiles.push(profile.to_string());
+    }
+    if profiles.is_empty() {
+        checks.push(Check {
+            name: "cloudflare-named".to_string(),
+            status: CheckStatus::Warn,
+            detail: "default backend is cloudflare-named but no profile is named".to_string(),
+            hint: Some(
+                "pass --profile <name> naming a cloudflare-named profile in the config file"
+                    .to_string(),
+            ),
+        });
+        return checks;
+    }
+    for profile_name in &profiles {
+        match config.profiles.get(profile_name) {
+            None => checks.push(Check {
+                name: format!("cloudflare-named {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "profile '{profile_name}' is not defined in the config file"
+                ),
+                hint: Some(format!(
+                    "add a [profiles.{profile_name}] cloudflare-named profile to the config file"
+                )),
+            }),
+            Some(ProfileConfig::CloudflareNamed(profile)) => {
+                let token_set = std::env::var(&profile.api_token_env)
+                    .is_ok_and(|value| !value.trim().is_empty());
+                if token_set {
+                    checks.push(Check {
+                        name: format!("cloudflare-named {profile_name}"),
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "profile '{profile_name}' exists; environment variable {} is set",
+                            profile.api_token_env
+                        ),
+                        hint: None,
+                    });
+                } else {
+                    checks.push(Check {
+                        name: format!("cloudflare-named {profile_name}"),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "profile '{profile_name}' exists; environment variable {} is not set",
+                            profile.api_token_env
+                        ),
+                        hint: Some(format!(
+                            "set {} to a Cloudflare API token with Cloudflare Tunnel and Zone DNS edit permissions",
+                            profile.api_token_env
+                        )),
+                    });
+                }
+            }
+            Some(other) => checks.push(Check {
+                name: format!("cloudflare-named {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "profile '{profile_name}' is a '{}' profile, not cloudflare-named",
+                    other.kind().as_str()
+                ),
+                hint: Some(format!(
+                    "point profile '{profile_name}' at a cloudflare-named profile in the config file"
+                )),
+            }),
+        }
+    }
+    for svc in &named_services {
+        let anchored = match (&svc.profile, &svc.hostname) {
+            (Some(profile), Some(hostname)) => {
+                config.anchor_allows_hostname(profile, TunnelBackendKind::CloudflareNamed, hostname)
+            }
+            _ => false,
+        };
+        if anchored {
+            checks.push(Check {
+                name: format!("cloudflare-named {}", svc.name),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "service '{}' hostname {} is anchored by profile '{}'",
+                    svc.name,
+                    svc.hostname.as_deref().unwrap_or_default(),
+                    svc.profile.as_deref().unwrap_or_default()
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(Check {
+                name: format!("cloudflare-named {}", svc.name),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "service '{}' hostname '{}' is not anchored by its config profile",
+                    svc.name,
+                    svc.hostname.as_deref().unwrap_or("(none)")
+                ),
+                hint: Some(format!(
+                    "align the hostname or allowed_hostnames of profile '{}' in the config file with service '{}'",
+                    svc.profile.as_deref().unwrap_or("(none)"),
+                    svc.name
+                )),
+            });
+        }
+    }
+    checks
+}
 /// True when something accepts connections on `127.0.0.1:port` — shared
 /// `pub(crate)` so one probe copy exists. Blocking is fine for its only
 /// caller: `cmd/proxy.rs`'s single pre-flight probe.
@@ -902,6 +1049,121 @@ mod tests {
         assert!(
             probe.port_alive,
             "the port is probed unconditionally, not only for a live pid"
+        );
+    }
+
+    static DOCTOR_NAMED_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn named_doctor_service(hostname: &str) -> Service {
+        let mut svc = service(ServiceKind::Static);
+        svc.backend = TunnelBackendKind::CloudflareNamed;
+        svc.profile = Some("work".to_string());
+        svc.hostname = Some(hostname.to_string());
+        svc.cf_tunnel_id = Some("tid-1".to_string());
+        svc.cf_zone_id = Some("zone1".to_string());
+        svc
+    }
+
+    fn named_doctor_config(env_name: &str) -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "work".to_string(),
+            ProfileConfig::CloudflareNamed(crate::config::CloudflareNamedProfile {
+                account_id: "acc1".to_string(),
+                zone_id: "zone1".to_string(),
+                hostname: "app.example.com".to_string(),
+                allowed_hostnames: Vec::new(),
+                api_token_env: env_name.to_string(),
+                api_base_url: None,
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn cloudflare_named_checks_are_silent_without_named_configuration() {
+        let checks = cloudflare_named_checks(&Config::default(), &[service(ServiceKind::Static)]);
+        assert!(checks.is_empty(), "{checks:?}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_warn_when_the_env_var_is_missing() {
+        let _guard = DOCTOR_NAMED_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        assert!(
+            checks.iter().any(|check| check.status == CheckStatus::Warn),
+            "{checks:?}"
+        );
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
+        );
+        let joined = checks
+            .iter()
+            .flat_map(|check| std::iter::once(check.detail.as_str()).chain(check.hint.as_deref()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("FT_DOCTOR_NAMED_MISSING_A1"), "{joined}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_never_print_the_env_var_value() {
+        let _guard = DOCTOR_NAMED_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("FT_DOCTOR_NAMED_SET_B2", "super-secret-token-value") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_SET_B2");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_SET_B2") };
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
+        );
+        let joined = checks
+            .iter()
+            .flat_map(|check| std::iter::once(check.detail.as_str()).chain(check.hint.as_deref()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("FT_DOCTOR_NAMED_SET_B2"), "{joined}");
+        assert!(!joined.contains("super-secret-token-value"), "{joined}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_warn_on_an_unanchored_service_hostname() {
+        let _guard = DOCTOR_NAMED_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("evil.example.com")]);
+        assert!(
+            checks.iter().any(|check| {
+                check.status == CheckStatus::Warn && check.detail.contains("not anchored")
+            }),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn cloudflare_named_checks_emit_for_a_default_named_profile() {
+        let _guard = DOCTOR_NAMED_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_DEFAULT_C3") };
+        let mut config = named_doctor_config("FT_DOCTOR_NAMED_DEFAULT_C3");
+        config.default_backend = Some("work".to_string());
+        let checks = cloudflare_named_checks(&config, &[]);
+        assert!(!checks.is_empty(), "default named profile must emit checks");
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
         );
     }
 }

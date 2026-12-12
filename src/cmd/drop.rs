@@ -83,12 +83,43 @@ async fn run_background(
 
     let config = Config::load_default()?;
     let provisional = name.clone().unwrap_or_else(|| format!("drop-{port}"));
-    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name, service_dir) =
-        reserve_entry(&state, &dir, port, name, 0, false, &backend_args, &config)?;
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name, service_dir) = match reserve_entry(
+        &state,
+        &dir,
+        port,
+        name,
+        0,
+        false,
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(triple) => triple,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        remove_reservation(&state, id);
+        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     if let Err(e) = drop_server::store_token(&service_dir, &token) {
         remove_reservation(&state, id);
@@ -167,6 +198,7 @@ fn reserve_entry(
     foreground: bool,
     backend_args: &BackendArgs,
     config: &Config,
+    bootstrap: Option<crate::backend::NamedBootstrap>,
 ) -> Result<(u64, String, PathBuf)> {
     Registry::update(state, |reg| -> Result<(u64, String, PathBuf)> {
         if let Some(other) = find_drop_dir_conflict(reg, dir) {
@@ -208,15 +240,21 @@ fn reserve_entry(
             profile: resolved.profile().map(str::to_string),
             hostname: resolved.hostname().map(str::to_string),
             subdomain: resolved.subdomain().map(str::to_string),
-            cf_tunnel_id: match &resolved {
-                crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
-                _ => None,
-            },
-            cf_zone_id: match &resolved {
-                crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
-                _ => None,
-            },
-            cf_dns_record_id: None,
+            cf_tunnel_id: bootstrap
+                .as_ref()
+                .map(|b| b.tunnel_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
+                    _ => None,
+                }),
+            cf_zone_id: bootstrap
+                .as_ref()
+                .map(|b| b.zone_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
+                    _ => None,
+                }),
+            cf_dns_record_id: bootstrap.and_then(|b| b.dns_record_id.clone()),
         });
         Ok((id, name, service_dir))
     })?
@@ -254,15 +292,16 @@ async fn run_foreground(
     state.ensure()?;
 
     let config = Config::load_default()?;
-    crate::backend::resolve_backend(
-        &backend_args,
-        &config,
-        &name.clone().unwrap_or_else(|| format!("drop-{port}")),
-        0,
-    )?
-    .ensure_installed()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("drop-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
-    let (id, name, service_dir) = reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name, service_dir) = match reserve_entry(
         &state,
         &dir,
         port,
@@ -271,9 +310,25 @@ async fn run_foreground(
         true,
         &backend_args,
         &config,
-    )?;
+        bootstrap.clone(),
+    ) {
+        Ok(triple) => triple,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+            }
+            return Err(e);
+        }
+    };
 
     let _entry = EntryGuard::new(state.clone(), id);
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     drop_server::store_token(&service_dir, &token)
         .with_context(|| format!("storing the drop token in {}", service_dir.display()))?;

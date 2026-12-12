@@ -1,0 +1,849 @@
+use crate::error::Result;
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+pub(crate) const DEFAULT_API_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
+
+pub(crate) trait HttpTransport: Send + Sync {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        api_token: &str,
+        body: Option<&Value>,
+    ) -> Result<HttpResponse>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub(crate) struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+impl UreqTransport {
+    pub(crate) fn new() -> Self {
+        Self {
+            agent: crate::backend::cloudflare_agent(),
+        }
+    }
+}
+
+impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpTransport for UreqTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        api_token: &str,
+        body: Option<&Value>,
+    ) -> Result<HttpResponse> {
+        let auth = format!("Bearer {api_token}");
+        let send = |resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>| {
+            let mut resp = resp.map_err(|e| {
+                anyhow::anyhow!(
+                    "Cloudflare API request {method} {url} failed: {}",
+                    sanitize(&e.to_string(), &[api_token])
+                )
+            })?;
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().map_err(|e| {
+                anyhow::anyhow!(
+                    "Cloudflare API request {method} {url} failed: {}",
+                    sanitize(&e.to_string(), &[api_token])
+                )
+            })?;
+            Ok::<HttpResponse, anyhow::Error>(HttpResponse { status, body: text })
+        };
+        match (method, body) {
+            ("GET", _) => send(
+                self.agent
+                    .get(url)
+                    .header("Authorization", &auth)
+                    .header("Content-Type", "application/json")
+                    .call(),
+            ),
+            ("DELETE", _) => send(
+                self.agent
+                    .delete(url)
+                    .header("Authorization", &auth)
+                    .header("Content-Type", "application/json")
+                    .call(),
+            ),
+            ("POST", Some(body)) => {
+                let text = serde_json::to_string(body)
+                    .context("serializing Cloudflare API request body")?;
+                send(
+                    self.agent
+                        .post(url)
+                        .header("Authorization", &auth)
+                        .header("Content-Type", "application/json")
+                        .send(text.as_str()),
+                )
+            }
+            ("PUT", Some(body)) => {
+                let text = serde_json::to_string(body)
+                    .context("serializing Cloudflare API request body")?;
+                send(
+                    self.agent
+                        .put(url)
+                        .header("Authorization", &auth)
+                        .header("Content-Type", "application/json")
+                        .send(text.as_str()),
+                )
+            }
+            _ => bail!("unsupported Cloudflare API request {method} {url}"),
+        }
+    }
+}
+
+fn deserialize_cf_code<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CfApiError {
+    #[serde(default, deserialize_with = "deserialize_cf_code")]
+    pub code: i64,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(bound(deserialize = "T: serde::de::DeserializeOwned"))]
+pub(crate) struct CfResponse<T> {
+    pub success: bool,
+    #[serde(default)]
+    pub errors: Vec<CfApiError>,
+    #[serde(default)]
+    pub result: Option<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapOutput {
+    pub tunnel_id: String,
+    pub tunnel_token: String,
+    pub dns_record_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTunnelResult {
+    id: String,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DnsRecordResult {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DnsListRecord {
+    id: String,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+pub fn api_token_from_env(env_name: &str) -> Result<String> {
+    match std::env::var(env_name) {
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => bail!(
+            "Cloudflare API token is not set; set {env_name} to an API token with Cloudflare Tunnel and Zone DNS edit permissions"
+        ),
+    }
+}
+
+fn normalize_base(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        DEFAULT_API_BASE_URL.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn endpoint(base_url: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+fn sanitize(message: &str, secrets: &[&str]) -> String {
+    let mut out = message.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
+    out
+}
+
+fn cf_error_message(errors: &[CfApiError], status: u16, secrets: &[&str]) -> String {
+    if errors.is_empty() {
+        return format!("Cloudflare API error (HTTP {status})");
+    }
+    let parts: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let message = sanitize(&e.message, secrets);
+            if e.code != 0 {
+                format!("code {}: {message}", e.code)
+            } else {
+                message
+            }
+        })
+        .collect();
+    format!("Cloudflare API error (HTTP {status}): {}", parts.join("; "))
+}
+
+fn decode<T>(resp: &HttpResponse) -> Result<CfResponse<T>>
+where
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::from_str::<CfResponse<T>>(&resp.body).with_context(|| {
+        format!(
+            "Cloudflare API returned an unparseable response (HTTP {})",
+            resp.status
+        )
+    })
+}
+
+fn ensure_success(resp: &HttpResponse, secrets: &[&str]) -> Result<()> {
+    if resp.status < 400 && resp.body.trim().is_empty() {
+        return Ok(());
+    }
+    let decoded = decode::<Value>(resp);
+    match decoded {
+        Ok(env) => {
+            if !env.success || resp.status >= 400 {
+                bail!("{}", cf_error_message(&env.errors, resp.status, secrets));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if resp.status >= 400 {
+                bail!("{}", cf_error_message(&[], resp.status, secrets));
+            }
+            Err(e)
+        }
+    }
+}
+
+fn require_result<T>(resp: &HttpResponse, secrets: &[&str]) -> Result<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let env = decode::<T>(resp)?;
+    if !env.success || resp.status >= 400 {
+        bail!("{}", cf_error_message(&env.errors, resp.status, secrets));
+    }
+    env.result.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Cloudflare API response is missing its result (HTTP {})",
+            resp.status
+        )
+    })
+}
+
+fn errors_of(resp: &HttpResponse) -> Vec<CfApiError> {
+    serde_json::from_str::<CfResponse<Value>>(&resp.body)
+        .map(|env| env.errors)
+        .unwrap_or_default()
+}
+
+fn is_already_exists(errors: &[CfApiError]) -> bool {
+    errors.iter().any(|e| {
+        e.code == 81053
+            || e.code == 81057
+            || e.message.to_ascii_lowercase().contains("already exists")
+    })
+}
+
+fn with_rollback(
+    transport: &dyn HttpTransport,
+    base: &str,
+    api_token: &str,
+    account_id: &str,
+    tunnel_id: &str,
+    secrets: &[&str],
+    original: anyhow::Error,
+) -> anyhow::Error {
+    match delete_tunnel(
+        transport, base, api_token, account_id, None, None, tunnel_id,
+    ) {
+        Ok(()) => original,
+        Err(rollback_err) => {
+            let original_text = sanitize(&format!("{original:#}"), secrets);
+            let rollback_text = sanitize(&format!("{rollback_err:#}"), secrets);
+            anyhow::anyhow!(
+                "{original_text} (rollback failed for tunnel {tunnel_id}: {rollback_text}; delete it manually)"
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bootstrap_tunnel(
+    transport: &dyn HttpTransport,
+    base_url: &str,
+    api_token: &str,
+    account_id: &str,
+    zone_id: &str,
+    tunnel_name: &str,
+    hostname: &str,
+    local_port: u16,
+) -> Result<BootstrapOutput> {
+    let base = normalize_base(base_url);
+    let api_secrets = [api_token];
+    let create_url = endpoint(&base, &format!("accounts/{account_id}/cfd_tunnel"));
+    let create_body = json!({
+        "name": tunnel_name,
+        "config_src": "cloudflare",
+    });
+    let create_resp = transport.request("POST", &create_url, api_token, Some(&create_body))?;
+    let created = require_result::<CreateTunnelResult>(&create_resp, &api_secrets)?;
+    let tunnel_id = created.id.trim().to_string();
+    ensure!(
+        !tunnel_id.is_empty(),
+        "Cloudflare API returned a tunnel without an id"
+    );
+
+    let token_result: Result<String> = (|| {
+        if let Some(token) = created.token.as_deref() {
+            let token = token.trim();
+            if !token.is_empty() {
+                return Ok(token.to_string());
+            }
+        }
+        let token_url = endpoint(
+            &base,
+            &format!("accounts/{account_id}/cfd_tunnel/{tunnel_id}/token"),
+        );
+        let resp = transport.request("GET", &token_url, api_token, None)?;
+        let token = require_result::<String>(&resp, &api_secrets)?;
+        let token = token.trim().to_string();
+        ensure!(
+            !token.is_empty(),
+            "Cloudflare API returned an empty tunnel token"
+        );
+        Ok(token)
+    })();
+    let tunnel_token = match token_result {
+        Ok(token) => token,
+        Err(e) => {
+            return Err(with_rollback(
+                transport,
+                &base,
+                api_token,
+                account_id,
+                &tunnel_id,
+                &[api_token],
+                e,
+            ));
+        }
+    };
+
+    let secrets: [&str; 2] = [api_token, tunnel_token.as_str()];
+
+    let config_url = endpoint(
+        &base,
+        &format!("accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations"),
+    );
+    let config_body = json!({
+        "config": {
+            "ingress": [
+                {"hostname": hostname, "service": format!("http://127.0.0.1:{local_port}")},
+                {"service": "http_status:404"},
+            ]
+        }
+    });
+    let config_result = transport
+        .request("PUT", &config_url, api_token, Some(&config_body))
+        .and_then(|resp| ensure_success(&resp, &secrets));
+    if let Err(e) = config_result {
+        return Err(with_rollback(
+            transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+        ));
+    }
+
+    let target = format!("{tunnel_id}.cfargotunnel.com");
+    let dns_url = endpoint(&base, &format!("zones/{zone_id}/dns_records"));
+    let dns_body = json!({
+        "type": "CNAME",
+        "name": hostname,
+        "content": target,
+        "proxied": true,
+    });
+    let dns_resp = transport.request("POST", &dns_url, api_token, Some(&dns_body))?;
+    let dns_ok = dns_resp.status < 400
+        && serde_json::from_str::<CfResponse<Value>>(&dns_resp.body)
+            .map(|env| env.success)
+            .unwrap_or(false);
+    if dns_ok {
+        match require_result::<DnsRecordResult>(&dns_resp, &secrets) {
+            Ok(record) if !record.id.trim().is_empty() => {
+                return Ok(BootstrapOutput {
+                    tunnel_id,
+                    tunnel_token,
+                    dns_record_id: Some(record.id),
+                });
+            }
+            Ok(_) => {
+                let e = anyhow::anyhow!("Cloudflare API returned a DNS record without an id");
+                return Err(with_rollback(
+                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                ));
+            }
+            Err(e) => {
+                return Err(with_rollback(
+                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                ));
+            }
+        }
+    }
+
+    let dns_errors = errors_of(&dns_resp);
+    if is_already_exists(&dns_errors) {
+        let list_url = endpoint(
+            &base,
+            &format!("zones/{zone_id}/dns_records?type=CNAME&name={hostname}"),
+        );
+        let list_result = transport
+            .request("GET", &list_url, api_token, None)
+            .and_then(|resp| require_result::<Vec<DnsListRecord>>(&resp, &secrets));
+        match list_result {
+            Ok(records) => {
+                if let Some(record) = records.iter().find(|r| {
+                    r.content
+                        .as_deref()
+                        .map(|c| c.trim().trim_end_matches('.').eq_ignore_ascii_case(&target))
+                        .unwrap_or(false)
+                }) {
+                    return Ok(BootstrapOutput {
+                        tunnel_id,
+                        tunnel_token,
+                        dns_record_id: Some(record.id.clone()),
+                    });
+                }
+                let e = anyhow::anyhow!(
+                    "hostname '{hostname}' is already pointed at another target, not {target}"
+                );
+                return Err(with_rollback(
+                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                ));
+            }
+            Err(e) => {
+                return Err(with_rollback(
+                    transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                ));
+            }
+        }
+    }
+
+    let e = anyhow::anyhow!(
+        "{}",
+        cf_error_message(&dns_errors, dns_resp.status, &secrets)
+    );
+    Err(with_rollback(
+        transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+    ))
+}
+
+pub fn delete_tunnel(
+    transport: &dyn HttpTransport,
+    base_url: &str,
+    api_token: &str,
+    account_id: &str,
+    zone_id: Option<&str>,
+    dns_record_id: Option<&str>,
+    tunnel_id: &str,
+) -> Result<()> {
+    let base = normalize_base(base_url);
+    let secrets = [api_token];
+    if let (Some(zone_id), Some(dns_record_id)) = (zone_id, dns_record_id) {
+        let url = endpoint(
+            &base,
+            &format!("zones/{zone_id}/dns_records/{dns_record_id}"),
+        );
+        let resp = transport.request("DELETE", &url, api_token, None)?;
+        if resp.status != 404 {
+            ensure_success(&resp, &secrets)?;
+        }
+    }
+    let url = endpoint(
+        &base,
+        &format!("accounts/{account_id}/cfd_tunnel/{tunnel_id}"),
+    );
+    let resp = transport.request("DELETE", &url, api_token, None)?;
+    if resp.status == 404 {
+        return Ok(());
+    }
+    ensure_success(&resp, &secrets)
+}
+
+pub async fn bootstrap_tunnel_async(
+    base_url: String,
+    api_token: String,
+    account_id: String,
+    zone_id: String,
+    tunnel_name: String,
+    hostname: String,
+    local_port: u16,
+) -> Result<BootstrapOutput> {
+    tokio::task::spawn_blocking(move || {
+        let transport = UreqTransport::new();
+        bootstrap_tunnel(
+            &transport,
+            &base_url,
+            &api_token,
+            &account_id,
+            &zone_id,
+            &tunnel_name,
+            &hostname,
+            local_port,
+        )
+    })
+    .await
+    .context("joining the Cloudflare bootstrap task")?
+}
+
+pub async fn delete_tunnel_async(
+    base_url: String,
+    api_token: String,
+    account_id: String,
+    zone_id: Option<String>,
+    dns_record_id: Option<String>,
+    tunnel_id: String,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let transport = UreqTransport::new();
+        delete_tunnel(
+            &transport,
+            &base_url,
+            &api_token,
+            &account_id,
+            zone_id.as_deref(),
+            dns_record_id.as_deref(),
+            &tunnel_id,
+        )
+    })
+    .await
+    .context("joining the Cloudflare delete task")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        url: String,
+        body: Option<Value>,
+    }
+
+    struct MockTransport {
+        queue: Mutex<VecDeque<HttpResponse>>,
+        requests: Mutex<Vec<RecordedRequest>>,
+    }
+
+    impl MockTransport {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                queue: Mutex::new(responses.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn recorded(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    impl HttpTransport for MockTransport {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _api_token: &str,
+            body: Option<&Value>,
+        ) -> Result<HttpResponse> {
+            self.requests
+                .lock()
+                .expect("requests lock")
+                .push(RecordedRequest {
+                    method: method.to_string(),
+                    url: url.to_string(),
+                    body: body.cloned(),
+                });
+            self.queue
+                .lock()
+                .expect("queue lock")
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("mock transport queue is empty"))
+        }
+    }
+
+    fn envelope_ok(result: Value) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            body: json!({"success": true, "errors": [], "result": result}).to_string(),
+        }
+    }
+
+    fn envelope_err(status: u16, code: i64, message: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            body: json!({"success": false, "errors": [{"code": code, "message": message}], "result": null})
+                .to_string(),
+        }
+    }
+
+    fn run_bootstrap(transport: &MockTransport) -> Result<BootstrapOutput> {
+        bootstrap_tunnel(
+            transport,
+            "https://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            "zone1",
+            "ft-svc",
+            "app.example.com",
+            3000,
+        )
+    }
+
+    #[test]
+    fn bootstrap_happy_path_uses_create_token_and_creates_dns() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-1", "token": "tunnel-token"})),
+            envelope_ok(json!({})),
+            envelope_ok(json!({"id": "dns-1"})),
+        ]);
+        let out = run_bootstrap(&transport).expect("bootstrap must succeed");
+        assert_eq!(out.tunnel_id, "tid-1");
+        assert_eq!(out.tunnel_token, "tunnel-token");
+        assert_eq!(out.dns_record_id.as_deref(), Some("dns-1"));
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert_eq!(recorded[0].method, "POST");
+        assert!(
+            recorded[0].url.ends_with("/accounts/acc1/cfd_tunnel"),
+            "{}",
+            recorded[0].url
+        );
+        assert_eq!(
+            recorded[0].body.as_ref().expect("create body")["name"],
+            "ft-svc"
+        );
+        assert_eq!(
+            recorded[0].body.as_ref().expect("create body")["config_src"],
+            "cloudflare"
+        );
+        assert_eq!(recorded[1].method, "PUT");
+        assert!(
+            recorded[1]
+                .url
+                .ends_with("/accounts/acc1/cfd_tunnel/tid-1/configurations"),
+            "{}",
+            recorded[1].url
+        );
+        let ingress = &recorded[1].body.as_ref().expect("config body")["config"]["ingress"];
+        assert_eq!(ingress[0]["hostname"], "app.example.com");
+        assert_eq!(ingress[0]["service"], "http://127.0.0.1:3000");
+        assert_eq!(ingress[1]["service"], "http_status:404");
+        assert_eq!(recorded[2].method, "POST");
+        assert!(
+            recorded[2].url.ends_with("/zones/zone1/dns_records"),
+            "{}",
+            recorded[2].url
+        );
+        assert_eq!(
+            recorded[2].body.as_ref().expect("dns body")["type"],
+            "CNAME"
+        );
+        assert_eq!(
+            recorded[2].body.as_ref().expect("dns body")["content"],
+            "tid-1.cfargotunnel.com"
+        );
+        assert_eq!(
+            recorded[2].body.as_ref().expect("dns body")["proxied"],
+            true
+        );
+    }
+
+    #[test]
+    fn bootstrap_fetches_token_when_create_response_omits_it() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-2"})),
+            envelope_ok(json!("fetched-token")),
+            envelope_ok(json!({})),
+            envelope_ok(json!({"id": "dns-2"})),
+        ]);
+        let out = run_bootstrap(&transport).expect("bootstrap must succeed");
+        assert_eq!(out.tunnel_token, "fetched-token");
+        let recorded = transport.recorded();
+        assert_eq!(recorded[1].method, "GET");
+        assert!(
+            recorded[1]
+                .url
+                .ends_with("/accounts/acc1/cfd_tunnel/tid-2/token"),
+            "{}",
+            recorded[1].url
+        );
+    }
+
+    #[test]
+    fn bootstrap_adopts_existing_dns_record_pointing_at_the_new_tunnel() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-3", "token": "tok"})),
+            envelope_ok(json!({})),
+            envelope_err(400, 81053, "A record with those attributes already exists."),
+            envelope_ok(json!([{"id": "dns-existing", "content": "TID-3.CFARGOTUNNEL.COM"}])),
+        ]);
+        let out = run_bootstrap(&transport).expect("bootstrap must adopt the dns record");
+        assert_eq!(out.dns_record_id.as_deref(), Some("dns-existing"));
+        let recorded = transport.recorded();
+        assert!(
+            recorded.iter().all(|r| r.method != "DELETE"),
+            "adoption must not roll back: {recorded:?}"
+        );
+        assert!(
+            recorded[3].url.contains("type=CNAME&name=app.example.com"),
+            "{}",
+            recorded[3].url
+        );
+    }
+
+    #[test]
+    fn bootstrap_dns_conflict_fails_loudly_and_rolls_back_the_tunnel() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-4", "token": "tok"})),
+            envelope_ok(json!({})),
+            envelope_err(400, 81057, "already exists"),
+            envelope_ok(json!([{"id": "dns-other", "content": "elsewhere.example.com"}])),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("conflicting dns must fail");
+        assert!(
+            format!("{err:#}").contains("already pointed at another target"),
+            "{err:#}"
+        );
+        let recorded = transport.recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-4")),
+            "rollback delete must fire: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_config_failure_rolls_back_the_tunnel() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-5", "token": "tok"})),
+            envelope_err(500, 1000, "configuration rejected"),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("config failure must fail");
+        assert!(
+            format!("{err:#}").contains("configuration rejected"),
+            "{err:#}"
+        );
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert_eq!(recorded[2].method, "DELETE");
+        assert!(recorded[2].url.ends_with("/cfd_tunnel/tid-5"));
+    }
+
+    #[test]
+    fn bootstrap_token_fetch_failure_rolls_back_the_tunnel() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-6"})),
+            envelope_err(403, 1000, "token forbidden"),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("token fetch failure must fail");
+        assert!(format!("{err:#}").contains("token forbidden"), "{err:#}");
+        let recorded = transport.recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-6")),
+            "{recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_errors_never_leak_secrets() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-7", "token": "tunnel-secret-value"})),
+            envelope_err(500, 1000, "bad api-secret-token and tunnel-secret-value"),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("config failure must fail");
+        let text = format!("{err:#}");
+        assert!(!text.contains("api-secret-token"), "{text}");
+        assert!(!text.contains("tunnel-secret-value"), "{text}");
+        let transport =
+            MockTransport::new(vec![envelope_err(401, 1000, "invalid api-secret-token")]);
+        let err = run_bootstrap(&transport).expect_err("create failure must fail");
+        assert!(!format!("{err:#}").contains("api-secret-token"), "{err:#}");
+    }
+
+    #[test]
+    fn delete_tunnel_removes_dns_then_tunnel_and_tolerates_404() {
+        let transport = MockTransport::new(vec![
+            envelope_err(404, 1000, "not found"),
+            envelope_ok(json!({})),
+        ]);
+        delete_tunnel(
+            &transport,
+            "https://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            Some("zone1"),
+            Some("dns-1"),
+            "tid-1",
+        )
+        .expect("404 dns delete must be tolerated");
+        let recorded = transport.recorded();
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        assert_eq!(recorded[0].method, "DELETE");
+        assert!(recorded[0].url.ends_with("/zones/zone1/dns_records/dns-1"));
+        assert_eq!(recorded[1].method, "DELETE");
+        assert!(recorded[1].url.ends_with("/accounts/acc1/cfd_tunnel/tid-1"));
+        let transport = MockTransport::new(vec![envelope_err(404, 1000, "not found")]);
+        delete_tunnel(
+            &transport,
+            "https://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            None,
+            None,
+            "tid-1",
+        )
+        .expect("404 tunnel delete must be tolerated");
+    }
+}

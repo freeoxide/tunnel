@@ -7,7 +7,8 @@ use crate::error::Result;
 use crate::model::{Registry, Service, TunnelBackendKind};
 use crate::state::StateDir;
 use anyhow::{Context, bail, ensure};
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -69,6 +70,119 @@ pub struct ResolvedFrp {
     pub tls_enable: Option<bool>,
     pub scheme: Option<String>,
     pub subdomain: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedBootstrap {
+    pub tunnel_id: String,
+    pub zone_id: String,
+    pub dns_record_id: Option<String>,
+    pub tunnel_token: String,
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))
+}
+
+pub async fn prepare_named_tunnel(
+    state: &StateDir,
+    resolved: &ResolvedBackend,
+    service_name: &str,
+    local_port: u16,
+) -> Result<Option<NamedBootstrap>> {
+    let ResolvedBackend::CloudflareNamed(p) = resolved else {
+        return Ok(None);
+    };
+    let registry = Registry::load(state)?;
+    if let Some(existing) = registry.services.iter().find(|svc| {
+        svc.backend == TunnelBackendKind::CloudflareNamed
+            && svc
+                .hostname
+                .as_deref()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&p.hostname))
+            && svc.status() != crate::model::ServiceStatus::Stale
+    }) {
+        bail!(
+            "hostname '{}' is already claimed by live service '{}'",
+            p.hostname,
+            existing.name
+        );
+    }
+    let api_token = crate::cloudflare_api::api_token_from_env(&p.api_token_env)?;
+    let base_url = p
+        .api_base_url
+        .clone()
+        .unwrap_or_else(|| crate::cloudflare_api::DEFAULT_API_BASE_URL.to_string());
+    let tunnel_name = format!("ft-{service_name}-{local_port}");
+    let out = crate::cloudflare_api::bootstrap_tunnel_async(
+        base_url,
+        api_token,
+        p.account_id.clone(),
+        p.zone_id.clone(),
+        tunnel_name,
+        p.hostname.clone(),
+        local_port,
+    )
+    .await?;
+    Ok(Some(NamedBootstrap {
+        tunnel_id: out.tunnel_id,
+        zone_id: p.zone_id.clone(),
+        dns_record_id: out.dns_record_id,
+        tunnel_token: out.tunnel_token,
+    }))
+}
+
+pub(crate) async fn rollback_named_bootstrap(
+    resolved: &ResolvedBackend,
+    bootstrap: &NamedBootstrap,
+) {
+    let ResolvedBackend::CloudflareNamed(p) = resolved else {
+        return;
+    };
+    let api_token = match crate::cloudflare_api::api_token_from_env(&p.api_token_env) {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "cannot roll back Cloudflare tunnel");
+            return;
+        }
+    };
+    let base_url = p
+        .api_base_url
+        .clone()
+        .unwrap_or_else(|| crate::cloudflare_api::DEFAULT_API_BASE_URL.to_string());
+    if let Err(e) = crate::cloudflare_api::delete_tunnel_async(
+        base_url,
+        api_token,
+        p.account_id.clone(),
+        Some(p.zone_id.clone()),
+        bootstrap.dns_record_id.clone(),
+        bootstrap.tunnel_id.clone(),
+    )
+    .await
+    {
+        tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "failed to roll back Cloudflare tunnel");
+    }
+}
+
+pub(crate) fn write_cloudflare_token(state: &StateDir, name: &str, token: &str) -> Result<PathBuf> {
+    let token = token.trim();
+    ensure!(
+        !token.is_empty(),
+        "Cloudflare tunnel token must not be empty"
+    );
+    state.ensure_service_dir(name)?;
+    let path = state.cloudflare_token_path(name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    crate::fsutil::apply_private_mode(&mut opts);
+    let mut file = opts
+        .open(&path)
+        .with_context(|| format!("writing Cloudflare tunnel token {}", path.display()))?;
+    file.write_all(token.as_bytes())
+        .with_context(|| format!("writing Cloudflare tunnel token {}", path.display()))?;
+    file.write_all(b"\n")
+        .with_context(|| format!("writing Cloudflare tunnel token {}", path.display()))?;
+    Ok(path)
 }
 
 /// A backend with its operator configuration fully resolved.
@@ -136,10 +250,15 @@ impl ResolvedBackend {
 
     pub fn observe_line(&self, line: &str) -> LineVerdict {
         match self {
-            ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => {
-                match cloudflared::extract_url(line) {
-                    Some(url) => LineVerdict::Ready(url),
-                    None => LineVerdict::Ignore,
+            ResolvedBackend::CloudflareQuick => match cloudflared::extract_url(line) {
+                Some(url) => LineVerdict::Ready(url),
+                None => LineVerdict::Ignore,
+            },
+            ResolvedBackend::CloudflareNamed(p) => {
+                if line.contains("Registered tunnel connection") {
+                    LineVerdict::Ready(format!("https://{}", p.hostname))
+                } else {
+                    LineVerdict::Ignore
                 }
             }
             ResolvedBackend::Sish(_) | ResolvedBackend::Frp(_) => LineVerdict::Ignore,
@@ -166,6 +285,42 @@ impl ResolvedBackend {
                     ready_url: None,
                     pidfile: None,
                     cleanup_paths: Vec::new(),
+                })
+            }
+            ResolvedBackend::CloudflareNamed(p) => {
+                let token_path = spec.service_dir.join("cloudflare-token");
+                ensure!(
+                    token_path.exists(),
+                    "Cloudflare tunnel token file {} not found; refusing to spawn cloudflared without it",
+                    token_path.display()
+                );
+                let pidfile = spec.service_dir.join("cloudflared.pid");
+                let _ = std::fs::remove_file(&pidfile);
+                let abs_token = absolute_path(&token_path)?;
+                let abs_pidfile = absolute_path(&pidfile)?;
+                let cloudflared = cloudflared::ensure_installed()?;
+                let mut cmd = tokio::process::Command::new(cloudflared);
+                cmd.args(["tunnel", "--no-autoupdate", "run", "--token-file"])
+                    .arg(&abs_token)
+                    .arg("--pidfile")
+                    .arg(&abs_pidfile)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    // SAFETY: parent_death_signal only issues prctl/getppid and returns
+                    // Err on failure, so exec is refused rather than spawned without it.
+                    cmd.pre_exec(crate::proc::parent_death_signal);
+                }
+                let child = cmd
+                    .spawn()
+                    .context("failed to spawn cloudflared tunnel process")?;
+                Ok(PreparedTunnel {
+                    child,
+                    ready_url: Some(format!("https://{}", p.hostname)),
+                    pidfile: Some(abs_pidfile.clone()),
+                    cleanup_paths: vec![abs_pidfile],
                 })
             }
             other => bail!("backend '{}' is not yet implemented", other.kind().as_str()),
@@ -576,11 +731,12 @@ pub async fn spawn_and_drain(
     })
 }
 
-#[allow(dead_code)]
 pub fn cloudflare_agent() -> ureq::Agent {
     let provider: Arc<rustls::crypto::CryptoProvider> = Arc::new(rustls_rustcrypto::provider());
     ureq::Agent::config_builder()
         .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)

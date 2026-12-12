@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::model::{Registry, Service};
+use crate::model::{Registry, Service, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -80,6 +80,12 @@ pub async fn run(target: String) -> Result<()> {
                 output::print_removed_stale(&service.name);
             }
         }
+    }
+    if service.backend == TunnelBackendKind::CloudflareNamed {
+        println!(
+            "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
+            service.name
+        );
     }
     Ok(())
 }

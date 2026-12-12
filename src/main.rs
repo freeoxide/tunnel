@@ -1,5 +1,6 @@
 mod backend;
 mod cli;
+mod cloudflare_api;
 mod cloudflared;
 mod cmd;
 mod config;
