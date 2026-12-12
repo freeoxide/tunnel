@@ -1,12 +1,8 @@
-//! The `sanitize` command: remove every dangling service (stale entries,
-//! zombie upstreams). Probes run before the registry lock; hits re-verified
-//! under it (id AND worker_pid); signals sent outside it. Foreground never killed.
-
 use std::time::Duration;
 
 use crate::cmd::doctor::origin_alive_async;
 use crate::error::Result;
-use crate::model::{Registry, Service, ServiceKind};
+use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -151,8 +147,9 @@ async fn judge(services: &[Service]) -> (Vec<Judgment>, Vec<String>) {
     (candidates, skipped_foreground)
 }
 
-/// Remove every dangling service (stale + zombie-upstream); see the module
-/// docs for the probe/re-verify/signal safety contract. Exits 0 whenever it ran.
+/// Remove every dangling service (stale + zombie-upstream); probes run
+/// before the registry lock, hits are re-verified under it (id+worker_pid),
+/// signals sent outside it; foreground never killed. Exits 0 whenever it ran.
 pub async fn run() -> Result<()> {
     let state = StateDir::new()?;
 
@@ -169,12 +166,16 @@ pub async fn run() -> Result<()> {
 
     let mut bullets = Vec::new();
     for (svc, action) in &removed {
+        if svc.backend == TunnelBackendKind::Frp {
+            let _ = std::fs::remove_file(state.frpc_config_path(&svc.name));
+        }
         match action {
             Action::PruneStale => {
-                if let Some(tpid) = svc.tunnel_pid
-                    && proc::pid_matches(tpid, "cloudflared")
-                {
-                    proc::terminate_orphan(tpid);
+                if let Some(tpid) = svc.tunnel_pid {
+                    let identity = svc.process_identity(&state);
+                    if proc::pid_matches_identity(tpid, &identity) {
+                        proc::terminate_orphan_with(tpid, &identity).await;
+                    }
                 }
                 bullets.push((svc.name.clone(), stale_reason(svc)));
             }
@@ -184,9 +185,10 @@ pub async fn run() -> Result<()> {
                     "foreground zombie reached teardown — sanitize must skip it"
                 );
                 let worker_ours = proc::pid_matches(svc.worker_pid, "run-worker");
+                let identity = svc.process_identity(&state);
                 let cloudflared_ours = svc
                     .tunnel_pid
-                    .map(|p| proc::pid_matches(p, "cloudflared"))
+                    .map(|p| proc::pid_matches_identity(p, &identity))
                     .unwrap_or(false);
                 if worker_ours || cloudflared_ours {
                     proc::shutdown_process_group(svc.worker_pid).await;
@@ -223,6 +225,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Lifecycle state of a tunnel service.
@@ -68,12 +68,46 @@ pub struct StaticFlags {
     /// `--spa`: rewrite unmatched paths to the root `index.html` — never
     /// dotfiles/traversal/symlink-escape refusals (see static_server docs).
     pub spa: bool,
-    /// `--cors`: permissive CORS headers; preflight deliberately 405s, so a
-    /// cross-origin browser cannot use Bearer auth (falls back to `?token=`).
+    /// `--cors`: permissive CORS headers; preflight is not answered (405
+    /// without `--token`, 401 without credentials with it), so cross-origin
+    /// Bearer can never work — use `?token=`.
     pub cors: bool,
     /// `--token`: required on every request (Bearer or `?token=`),
     /// constant-time, 401 BEFORE confinement — no 404 tree probing.
     pub token: Option<String>,
+}
+
+/// Backend that carries a service's traffic to the public internet.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunnelBackendKind {
+    #[default]
+    CloudflareQuick,
+    CloudflareNamed,
+    Sish,
+    Frp,
+}
+
+impl TunnelBackendKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunnelBackendKind::CloudflareQuick => "cloudflare-quick",
+            TunnelBackendKind::CloudflareNamed => "cloudflare-named",
+            TunnelBackendKind::Sish => "sish",
+            TunnelBackendKind::Frp => "frp",
+        }
+    }
+}
+
+fn is_default_backend(kind: &TunnelBackendKind) -> bool {
+    *kind == TunnelBackendKind::CloudflareQuick
+}
+
+pub fn sish_forward_spec(subdomain: Option<&str>, port: u16) -> String {
+    match subdomain {
+        Some(s) if !s.is_empty() => format!("{s}:80:127.0.0.1:{port}"),
+        _ => format!("80:127.0.0.1:{port}"),
+    }
 }
 
 /// A single managed tunnel service.
@@ -120,6 +154,20 @@ pub struct Service {
     /// cmdline token — plain liveness probe); `ft kill` signals that pid only.
     #[serde(default)]
     pub foreground: bool,
+    #[serde(default, skip_serializing_if = "is_default_backend")]
+    pub backend: TunnelBackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdomain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_tunnel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_zone_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_dns_record_id: Option<String>,
 }
 
 /// How long a pid-0 reserved entry is protected from `ft kill`/`ft prune`:
@@ -150,6 +198,38 @@ impl Service {
         }
     }
 
+    pub fn process_identity(&self, state: &crate::state::StateDir) -> crate::proc::ProcessIdentity {
+        if self.backend == TunnelBackendKind::Frp {
+            return crate::proc::ProcessIdentity::CmdlineContains {
+                unix_needle: state
+                    .frpc_config_path(&self.name)
+                    .to_string_lossy()
+                    .into_owned(),
+                windows_image: Some("frpc.exe"),
+            };
+        }
+        self.process_identity_for_dir(&state.service_dir(&self.name))
+    }
+
+    pub(crate) fn process_identity_for_dir(
+        &self,
+        service_dir: &Path,
+    ) -> crate::proc::ProcessIdentity {
+        match self.backend {
+            TunnelBackendKind::CloudflareQuick | TunnelBackendKind::CloudflareNamed => {
+                crate::proc::ProcessIdentity::Image("cloudflared")
+            }
+            TunnelBackendKind::Sish => crate::proc::ProcessIdentity::CmdlineContains {
+                unix_needle: sish_forward_spec(self.subdomain.as_deref(), self.port),
+                windows_image: None,
+            },
+            TunnelBackendKind::Frp => crate::proc::ProcessIdentity::CmdlineContains {
+                unix_needle: service_dir.join("frpc.toml").to_string_lossy().into_owned(),
+                windows_image: Some("frpc.exe"),
+            },
+        }
+    }
+
     /// True inside the reserve→spawn→record window that kill/prune must
     /// leave alone; complements [`status`]'s display-grade pid-0 Starting.
     pub fn start_in_progress(&self) -> bool {
@@ -166,6 +246,18 @@ impl Service {
     }
 }
 
+/// A remotely-managed Cloudflare tunnel kept after its local service stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTunnel {
+    pub name: String,
+    pub profile: String,
+    pub hostname: String,
+    pub cf_tunnel_id: String,
+    pub cf_zone_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_dns_record_id: Option<String>,
+}
+
 /// On-disk registry of all known services.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -174,6 +266,8 @@ pub struct Registry {
     pub next_id: u64,
     #[serde(default)]
     pub services: Vec<Service>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<RemoteTunnel>,
 }
 
 impl Default for Registry {
@@ -181,6 +275,7 @@ impl Default for Registry {
         Self {
             next_id: 1,
             services: Vec::new(),
+            tunnels: Vec::new(),
         }
     }
 }
@@ -213,6 +308,13 @@ mod tests {
             created_at: super::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 
@@ -456,5 +558,82 @@ mod tests {
     #[test]
     fn start_in_progress_false_once_pid_recorded() {
         assert!(!service(123_456, None, false).start_in_progress());
+    }
+
+    #[test]
+    fn legacy_entry_without_backend_deserializes_as_cloudflare_quick() {
+        let json = service_json(r#""kind": "static", "dir": "/tmp/dir","#);
+        let s: Service = serde_json::from_str(&json).expect("legacy entry must parse");
+        assert_eq!(s.backend, TunnelBackendKind::CloudflareQuick);
+        assert_eq!(s.profile, None);
+    }
+
+    #[test]
+    fn backend_fields_round_trip_through_json() {
+        let mut s = service(7, Some("https://app.example.com"), false);
+        s.backend = TunnelBackendKind::CloudflareNamed;
+        s.profile = Some("work".to_string());
+        s.hostname = Some("app.example.com".to_string());
+        s.cf_tunnel_id = Some("tid".to_string());
+        s.cf_zone_id = Some("zone".to_string());
+        s.cf_dns_record_id = Some("rec".to_string());
+        let encoded = serde_json::to_string(&s).expect("encode");
+        assert!(encoded.contains("cloudflare-named"), "{encoded}");
+        let decoded: Service = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn quick_fields_are_omitted_from_json() {
+        let s = service(7, None, false);
+        let encoded = serde_json::to_string(&s).expect("encode");
+        assert!(!encoded.contains("backend"), "{encoded}");
+        assert!(!encoded.contains("cf_tunnel_id"), "{encoded}");
+    }
+
+    #[test]
+    fn process_identity_for_quick_is_cloudflared_image() {
+        let s = service(7, None, false);
+        let state = crate::state::StateDir::new_at(PathBuf::from("/tmp/state"));
+        assert_eq!(
+            s.process_identity(&state),
+            crate::proc::ProcessIdentity::Image("cloudflared")
+        );
+    }
+
+    #[test]
+    fn process_identity_for_sish_is_never_bare_ssh() {
+        let mut s = service(7, None, false);
+        s.backend = TunnelBackendKind::Sish;
+        s.subdomain = Some("api".to_string());
+        s.port = 3000;
+        let state = crate::state::StateDir::new_at(PathBuf::from("/tmp/state"));
+        match s.process_identity(&state) {
+            crate::proc::ProcessIdentity::CmdlineContains { unix_needle, .. } => {
+                assert_ne!(unix_needle, "ssh");
+                assert!(unix_needle.contains("api"));
+                assert!(unix_needle.contains("3000"), "{unix_needle}");
+            }
+            other => panic!("expected cmdline identity, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn process_identity_for_frp_uses_the_config_path() {
+        let mut s = service(7, None, false);
+        s.backend = TunnelBackendKind::Frp;
+        s.name = "api".to_string();
+        let state = crate::state::StateDir::new_at(PathBuf::from("/tmp/state"));
+        let expected = state.frpc_config_path("api").to_string_lossy().into_owned();
+        match s.process_identity(&state) {
+            crate::proc::ProcessIdentity::CmdlineContains {
+                unix_needle,
+                windows_image,
+            } => {
+                assert_eq!(unix_needle, expected);
+                assert_eq!(windows_image, Some("frpc.exe"));
+            }
+            other => panic!("expected cmdline identity, got {other:?}"),
+        }
     }
 }

@@ -39,6 +39,8 @@ harness = false
 name = "registry_cycle"
 harness = false
 
+# `codegen-units = 1` + thin LTO remove build-to-build codegen variance so
+# bench numbers compare like-for-like across builds of the same code.
 [profile.bench]
 lto = "thin"
 codegen-units = 1
@@ -77,6 +79,10 @@ open = "5.3.5"
 percent-encoding = "2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12"] }
 tokio = { version = "1.52.3", features = ["full"] }
 # toride is pinned by git rev (unpublished). The `version` field only satisfies
 # cargo-deny's wildcard ban — it changes no resolution and must track toride's

@@ -4,8 +4,19 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    Image(&'static str),
+    /// On Windows, `windows_image: Some` is image-only; `None` fails closed.
+    CmdlineContains {
+        unix_needle: String,
+        windows_image: Option<&'static str>,
+    },
+}
+
 /// Spawn the command child with `PORT=port`; on Unix it leads its own group
 /// ([`own_process_group`]) so [`shutdown_child_command`] takes the subtree down.
+/// Linux PDEATHSIG kills only this child on hard kill; grandchildren survive.
 pub(crate) fn spawn_command_child(
     command: &[std::ffi::OsString],
     port: u16,
@@ -24,11 +35,15 @@ pub(crate) fn spawn_command_child(
 
     #[cfg(unix)]
     unsafe {
+        // SAFETY: own_process_group only calls setpgid, allocates no heap, and
+        // returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(own_process_group);
     }
 
     #[cfg(target_os = "linux")]
     unsafe {
+        // SAFETY: parent_death_signal only issues prctl/getppid syscalls, allocates
+        // no heap, and returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(parent_death_signal);
     }
 
@@ -41,24 +56,21 @@ pub(crate) fn spawn_command_child(
 #[cfg(unix)]
 fn own_process_group() -> Result<(), std::io::Error> {
     nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
-        .map_err(|e| std::io::Error::other(format!("setpgid failed: {e}")))
+        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
 }
 
 /// Request SIGKILL on parent death; refuse to exec if the parent is already
 /// gone (getppid()==1). `pub(crate)`: both pre-exec sites share this handler.
 #[cfg(target_os = "linux")]
 pub(crate) fn parent_death_signal() -> Result<(), std::io::Error> {
-    // SAFETY: prctl sets a kernel attribute on this pre-exec process; a
-    // failed prctl is surfaced — exec'ing without the death signal is the
-    // exact failure this hook must prevent.
+    // SAFETY: prctl/getppid are async-signal-safe syscalls with no heap
+    // allocation; a failed prctl is surfaced so exec is refused instead.
     unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         if libc::getppid() == 1 {
-            return Err(std::io::Error::other(
-                "parent died before prctl(PR_SET_PDEATHSIG); refusing to exec",
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
         }
     }
     Ok(())
@@ -94,11 +106,15 @@ pub(crate) async fn shutdown_child_command(
         return;
     };
     if monitor.is_finished() {
+        // Finished monitor: no SIGKILL escalation follows, so a grandchild
+        // that ignores SIGTERM and outlives a self-exited leader can survive.
         return;
     }
     #[cfg(unix)]
     {
         let group = Pid::from_raw(-(pid as i32));
+        // Accepted TOCTOU: the monitor may finish before this kill, freeing
+        // pid; reuse needs pid wrap plus a new leader with that pgid in-window.
         let _ = kill(group, Signal::SIGTERM);
         if tokio::time::timeout(CHILD_SHUTDOWN_GRACE, &mut *monitor)
             .await
@@ -138,6 +154,36 @@ pub fn pid_matches(pid: u32, needle: &str) -> bool {
         let _ = needle;
         kill(Pid::from_raw(pid as i32), None).is_ok()
     }
+}
+
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+fn cmdline_identity_matches(pid: u32, needle: &str) -> bool {
+    !needle.is_empty() && cmdline_contains(pid, needle)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn cmdline_identity_matches(_pid: u32, _needle: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn pid_matches_identity(pid: u32, identity: &ProcessIdentity) -> bool {
+    match identity {
+        ProcessIdentity::Image(name) => !name.is_empty() && pid_matches(pid, name),
+        ProcessIdentity::CmdlineContains { unix_needle, .. } => {
+            cmdline_identity_matches(pid, unix_needle)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn pid_matches_identity(pid: u32, identity: &ProcessIdentity) -> bool {
+    windows_proc::pid_matches_identity(pid, identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn pid_matches_identity(_pid: u32, _identity: &ProcessIdentity) -> bool {
+    false
 }
 
 /// True if one of *our* workers is alive at `pid` (cmdline/image contains
@@ -218,6 +264,41 @@ mod windows_proc {
         pid_matches(pid, "run-worker")
     }
 
+    pub fn pid_matches_identity(pid: u32, identity: &super::ProcessIdentity) -> bool {
+        use super::ProcessIdentity;
+        match identity {
+            ProcessIdentity::Image(name) => {
+                if name.is_empty() {
+                    return false;
+                }
+                let want = if name.ends_with(".exe") {
+                    (*name).to_string()
+                } else {
+                    format!("{name}.exe")
+                };
+                image_path(pid).map(|p| p.ends_with(&want)).unwrap_or(false)
+            }
+            ProcessIdentity::CmdlineContains {
+                unix_needle,
+                windows_image: Some(img),
+            } => {
+                !unix_needle.is_empty()
+                    && !img.is_empty()
+                    && image_path(pid).map(|p| p.ends_with(img)).unwrap_or(false)
+            }
+            ProcessIdentity::CmdlineContains {
+                windows_image: None,
+                ..
+            } => false,
+        }
+    }
+
+    pub fn terminate_orphan_with(pid: u32, identity: &super::ProcessIdentity) {
+        if pid_matches_identity(pid, identity) {
+            let _ = terminate(pid);
+        }
+    }
+
     fn terminate(pid: u32) -> bool {
         unsafe {
             let Some(h) = open(pid) else {
@@ -241,10 +322,9 @@ mod windows_proc {
     }
 
     /// Terminate an orphaned cloudflared by pid (gated on identity).
+    #[allow(dead_code)]
     pub fn terminate_orphan(pid: u32) {
-        if pid_matches(pid, "cloudflared") {
-            let _ = terminate(pid);
-        }
+        terminate_orphan_with(pid, &super::ProcessIdentity::Image("cloudflared"));
     }
 
     /// Terminate a spawned command child by pid, no identity needle: sound
@@ -318,7 +398,10 @@ mod windows_proc {
     }
 }
 
+// `terminate_child` stays private: its only caller is in this module, and an
+// unreferenced `pub use` warns on Windows (invisible to Linux gates).
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub use windows_proc::{
     create_kill_on_close_job, pid_alive, pid_matches, process_exists, shutdown_process_group,
     terminate_foreground, terminate_orphan,
@@ -356,12 +439,33 @@ pub async fn shutdown_process_group(pgid: u32) {
     let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
 }
 
+#[cfg(unix)]
+#[allow(clippy::unused_async)]
+pub async fn terminate_orphan_with(pid: u32, identity: &ProcessIdentity) {
+    if !pid_matches_identity(pid, identity) {
+        return;
+    }
+    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+pub async fn terminate_orphan_with(pid: u32, identity: &ProcessIdentity) {
+    #[cfg(windows)]
+    windows_proc::terminate_orphan_with(pid, identity);
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, identity);
+    }
+}
+
 /// Identity-gated SIGTERM of an orphaned cloudflared (PDEATHSIG cannot survive
 /// a host reboot). The gate lives HERE: a locked registry save can sit between
 /// a caller's decision and the signal, so a recycled pid must be re-verified.
 #[cfg(unix)]
+#[allow(dead_code)]
 pub fn terminate_orphan(pid: u32) {
-    if !pid_matches(pid, "cloudflared") {
+    if !pid_matches_identity(pid, &ProcessIdentity::Image("cloudflared")) {
         return;
     }
     let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
@@ -538,11 +642,11 @@ mod command_child_tests {
     }
 
     fn probe_alive(pid: u32) -> bool {
-        if kill(Pid::from_raw(pid as i32), None).is_err() {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         {
+            if kill(Pid::from_raw(pid as i32), None).is_err() {
+                return false;
+            }
             // /proc/<pid>/stat is "pid (comm) state ..." and comm may contain
             // spaces and parens, so parse from after the LAST ')'.
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -551,8 +655,12 @@ mod command_child_tests {
             {
                 return state != 'Z';
             }
+            true
         }
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            kill(Pid::from_raw(pid as i32), None).is_ok()
+        }
     }
 
     #[tokio::test]
@@ -701,6 +809,52 @@ mod tests {
         child.wait().expect("reap sleep child");
     }
 
+    #[test]
+    fn pid_matches_identity_image_and_cmdline_contains() {
+        let decoy = spawn_group_decoy("while :; do sleep 30; done", Some("ft-identity-needle"));
+        assert!(pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: "ft-identity-needle".to_string(),
+                windows_image: None
+            }
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: String::new(),
+                windows_image: None
+            }
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::Image("cloudflared")
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::Image("")
+        ));
+    }
+
+    #[test]
+    fn pid_matches_identity_cmdline_excludes_environment() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("FT_IDENTITY_ENV_NEEDLE", "ft-env-only-needle")
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        assert!(!pid_matches_identity(
+            pid,
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: "ft-env-only-needle".to_string(),
+                windows_image: None
+            }
+        ));
+        child.kill().expect("kill sleep child");
+        child.wait().expect("reap sleep child");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_argv_contains_ignores_environment() {
@@ -729,19 +883,23 @@ mod tests {
     }
 
     fn probe_alive(pid: u32) -> bool {
-        if kill(Pid::from_raw(pid as i32), None).is_err() {
-            return false;
-        }
         #[cfg(target_os = "linux")]
         {
+            if kill(Pid::from_raw(pid as i32), None).is_err() {
+                return false;
+            }
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 && let Some(close) = stat.rfind(')')
                 && let Some(state) = stat[close + 1..].trim().chars().next()
             {
                 return state != 'Z';
             }
+            true
         }
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            kill(Pid::from_raw(pid as i32), None).is_ok()
+        }
     }
 
     struct GroupDecoy {
@@ -824,10 +982,20 @@ mod tests {
                 .stdout
                 .take()
                 .expect("the decoy stdout must be piped");
-            let mut line = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut line)
-                .expect("the decoy must print its member pid");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("the decoy must print its member pid");
+                    line
+                }),
+            )
+            .await
+            .expect("the decoy must print its member pid within five seconds")
+            .expect("the blocking member-pid read must complete");
             line.trim().parse().expect("the member pid must be numeric")
         };
         assert!(
@@ -866,10 +1034,20 @@ mod tests {
                 .stdout
                 .take()
                 .expect("the stubborn decoy stdout must be piped");
-            let mut line = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut line)
-                .expect("the stubborn decoy must announce its trap");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("the stubborn decoy must announce its trap");
+                    line
+                }),
+            )
+            .await
+            .expect("the stubborn decoy must announce its trap within five seconds")
+            .expect("the blocking readiness read must complete");
             assert_eq!(line.trim(), "ready");
         }
         let escalated = std::time::Instant::now();
@@ -921,5 +1099,96 @@ mod windows_tests {
         let guard = create_kill_on_close_job();
         assert!(guard.is_some(), "kill-on-close job creation failed");
         drop(guard);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod sish_identity_tests {
+    use super::*;
+
+    struct SishDecoy {
+        child: std::process::Child,
+    }
+
+    impl SishDecoy {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for SishDecoy {
+        fn drop(&mut self) {
+            let group = Pid::from_raw(-(self.child.id() as i32));
+            let _ = kill(group, Signal::SIGKILL);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn spawn_sish_decoy(extra_args: &[&str], ready_needle: &str) -> SishDecoy {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("while :; do sleep 30; done")
+            .args(extra_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sish decoy");
+        let decoy = SishDecoy { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_matches(decoy.pid(), ready_needle) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sish decoy never became probe-ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        decoy
+    }
+
+    #[tokio::test]
+    async fn sish_identity_matches_only_the_decoy_carrying_our_forward_spec() {
+        let needle = crate::model::sish_forward_spec(Some("mysub-42"), 8080);
+        assert_eq!(needle, "mysub-42:80:127.0.0.1:8080");
+        assert!(needle.contains(":80:127.0.0.1:"));
+        assert_ne!(needle, "ssh");
+        let identity = ProcessIdentity::CmdlineContains {
+            unix_needle: needle.clone(),
+            windows_image: None,
+        };
+        let forward_arg = format!("-R{needle}");
+        let mut matching = spawn_sish_decoy(&["ssh", &forward_arg, "sish.example.com"], &needle);
+        assert!(pid_matches_identity(matching.pid(), &identity));
+        terminate_orphan_with(matching.pid(), &identity).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matching
+            .child
+            .try_wait()
+            .expect("try_wait matching decoy")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching decoy did not die within the bound"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut foreign =
+            spawn_sish_decoy(&["ssh", "user@other.example.com"], "user@other.example.com");
+        assert!(!pid_matches_identity(foreign.pid(), &identity));
+        terminate_orphan_with(foreign.pid(), &identity).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            foreign
+                .child
+                .try_wait()
+                .expect("try_wait foreign decoy")
+                .is_none(),
+            "the unrelated ssh session must survive the identity-gated signal"
+        );
+        assert!(process_exists(foreign.pid()));
     }
 }

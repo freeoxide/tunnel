@@ -1,16 +1,11 @@
-//! The HOOK command: an ft-owned webhook receiver/inspector origin (see
-//! `hook_server`) behind a Quick Tunnel; the port is ft's own and must be
-//! free. Keep the foreground teardown order in sync with start's.
-
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, ensure};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::Mutex;
 
 use super::start;
-use crate::cloudflared;
+use crate::backend::{DrainSink, TunnelSpec};
+use crate::cli::BackendArgs;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::ServiceKind;
 use crate::port;
@@ -23,6 +18,7 @@ pub async fn run(
     name: Option<String>,
     foreground: bool,
     keep: Option<u16>,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let port = match port {
         Some(p) => {
@@ -38,9 +34,9 @@ pub async fn run(
     let keep = keep.unwrap_or(hook_server::DEFAULT_KEEP);
 
     if foreground {
-        run_foreground(port, name, keep).await
+        run_foreground(port, name, keep, backend_args).await
     } else {
-        run_background(port, name, keep).await
+        run_background(port, name, keep, backend_args).await
     }
 }
 
@@ -64,14 +60,27 @@ async fn open_hook_log(
     .context("joining the hook request store load task")?
 }
 
-async fn run_background(port: u16, name: Option<String>, keep: u16) -> Result<()> {
+async fn run_background(
+    port: u16,
+    name: Option<String>,
+    keep: u16,
+    backend_args: BackendArgs,
+) -> Result<()> {
     let state = StateDir::new()?;
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("hook-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name) = start::reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match start::reserve_entry(
         &state,
         ServiceKind::Hook,
         None,
@@ -81,18 +90,65 @@ async fn run_background(port: u16, name: Option<String>, keep: u16) -> Result<()
         0,
         false,
         Default::default(),
-    )?;
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        start::remove_reservation(&state, id);
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     let worker_pid = match spawn::spawn_hook_worker(id, &name, port, keep) {
         Ok(pid) => pid,
         Err(e) => {
             start::remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    start::record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = start::record_worker_pid(&state, id, worker_pid) {
+        start::teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
-    start::poll_for_url(&state, id, &name, worker_pid).await
+    let result = start::poll_for_url(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    result
 }
 
 enum ReaderExit {
@@ -100,15 +156,28 @@ enum ReaderExit {
     Signal,
 }
 
-async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()> {
+async fn run_foreground(
+    port: u16,
+    name: Option<String>,
+    keep: u16,
+    backend_args: BackendArgs,
+) -> Result<()> {
     use crate::server::static_server;
 
     let state = StateDir::new()?;
     state.ensure()?;
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("hook-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
-    let (id, name) = start::reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match start::reserve_entry(
         &state,
         ServiceKind::Hook,
         None,
@@ -118,22 +187,67 @@ async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()
         std::process::id(),
         true,
         Default::default(),
-    )?;
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     let _entry = start::EntryGuard::new(state.clone(), id);
 
-    let tunnel_log = state.tunnel_log(&name);
-    let log_writer = Arc::new(Mutex::new(
-        crate::fsutil::open_private_append_async(&tunnel_log)
-            .await
-            .with_context(|| format!("opening tunnel log {}", tunnel_log.display()))?,
-    ));
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     #[cfg(unix)]
-    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing SIGTERM handler")?;
+    let mut sig_term =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(handler) => handler,
+            Err(e) => {
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return Err(e).context("installing SIGTERM handler");
+            }
+        };
 
-    let hook_log = open_hook_log(&state, &name, keep).await?;
+    let hook_log = match open_hook_log(&state, &name, keep).await {
+        Ok(log) => log,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
     let router = hook_server::router(hook_log);
     let mut server_handle = tokio::spawn(async move {
         if let Err(e) = static_server::serve(router, port).await {
@@ -141,45 +255,59 @@ async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()
         }
     });
 
-    let mut child = match cloudflared::spawn(port) {
-        Ok(c) => c,
+    let resolved = match crate::backend::resolve_backend(&backend_args, &config, &name, id) {
+        Ok(resolved) => resolved,
         Err(e) => {
             server_handle.abort();
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    let tunnel_pid = child.id();
-
-    let found = Arc::new(AtomicBool::new(false));
-    let mut tasks = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        tasks.push(tokio::spawn(start::drain_and_announce(
-            BufReader::new(out).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
-    if let Some(err) = child.stderr.take() {
-        tasks.push(tokio::spawn(start::drain_and_announce(
-            BufReader::new(err).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
+    let spec = TunnelSpec {
+        service_id: id,
+        name: name.clone(),
+        local_port: port,
+        service_dir: state.service_dir(&name),
+        tunnel_log: state.tunnel_log(&name),
+    };
+    let mut session = match crate::backend::spawn_and_drain(
+        &state,
+        &resolved,
+        &spec,
+        DrainSink::LogAndPrint {
+            name: name.clone(),
+            local_port: port,
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            server_handle.abort();
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -197,7 +325,7 @@ async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()
     };
     #[cfg(not(unix))]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -210,13 +338,9 @@ async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()
         }
     };
 
-    if matches!(exit_reason, ReaderExit::Signal) {
-        cloudflared::shutdown(tunnel_pid, &mut child).await;
-    }
-
-    for task in tasks {
-        task.abort();
-    }
+    session
+        .shutdown(matches!(exit_reason, ReaderExit::Signal))
+        .await;
 
     match tokio::time::timeout(start::SERVER_SHUTDOWN_TIMEOUT, &mut server_handle).await {
         Ok(_) => {}

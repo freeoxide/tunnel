@@ -1,12 +1,9 @@
-//! The `doctor` command: read-only tunnel health diagnostics — `Registry::load`
-//! only (creates nothing), no signals, no child processes; remediation printed,
-//! never executed; exits 0 unless the state dir is unresolvable.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::PROBE_TIMEOUT;
+use crate::config::{Config, FrpMode, FrpProfile, ProfileConfig, SishProfile, is_valid_hostname};
 use crate::error::Result;
-use crate::model::{Registry, Service, ServiceKind, ServiceStatus};
+use crate::model::{Registry, Service, ServiceKind, ServiceStatus, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -62,8 +59,20 @@ pub async fn run() -> Result<()> {
     let state = StateDir::new()?;
 
     let mut checks = vec![cloudflared_check()];
+    let (config, config_ok) = match Config::load_default() {
+        Ok(config) => (config, true),
+        Err(e) => {
+            checks.push(Check {
+                name: "config".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!("cannot be loaded ({e})"),
+                hint: Some("fix or remove the config file named in the detail".to_string()),
+            });
+            (Config::default(), false)
+        }
+    };
 
-    match Registry::load(&state) {
+    let services = match Registry::load(&state) {
         Ok(reg) => {
             let probes: Vec<_> = reg
                 .services
@@ -78,18 +87,27 @@ pub async fn run() -> Result<()> {
                 };
                 checks.extend(service_checks(svc, status, origin, command));
             }
+            reg.services
         }
-        Err(e) => checks.push(Check {
-            name: "registry".to_string(),
-            status: CheckStatus::Fail,
-            detail: format!("cannot be loaded ({e})"),
-            hint: Some(format!(
-                "repair or remove {} — with it unreadable, every registry-backed \
-                 command is blocked",
-                state.registry_path().display()
-            )),
-        }),
+        Err(e) => {
+            checks.push(Check {
+                name: "registry".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("cannot be loaded ({e})"),
+                hint: Some(format!(
+                    "repair or remove {} — with it unreadable, every registry-backed \
+                     command is blocked",
+                    state.registry_path().display()
+                )),
+            });
+            Vec::new()
+        }
+    };
+
+    if config_ok {
+        checks.extend(cloudflare_named_checks(&config, &services));
     }
+    checks.extend(sish_and_frp_checks(&config, &services));
 
     output::print_doctor(&checks);
     Ok(())
@@ -132,6 +150,340 @@ fn cloudflared_check() -> Check {
     }
 }
 
+pub(crate) fn cloudflare_named_checks(config: &Config, services: &[Service]) -> Vec<Check> {
+    let named_services: Vec<&Service> = services
+        .iter()
+        .filter(|svc| svc.backend == TunnelBackendKind::CloudflareNamed)
+        .collect();
+    let default_profile = config.default_backend.as_deref().filter(|value| {
+        matches!(
+            config.profiles.get(*value),
+            Some(ProfileConfig::CloudflareNamed(_))
+        )
+    });
+    let default_is_named_kind = config.default_backend.as_deref() == Some("cloudflare-named");
+    if named_services.is_empty() && default_profile.is_none() && !default_is_named_kind {
+        return Vec::new();
+    }
+    let mut checks = Vec::new();
+    let mut profiles: Vec<String> = Vec::new();
+    for svc in &named_services {
+        if let Some(profile) = &svc.profile
+            && !profiles.contains(profile)
+        {
+            profiles.push(profile.clone());
+        }
+    }
+    if let Some(profile) = default_profile
+        && !profiles.iter().any(|existing| existing == profile)
+    {
+        profiles.push(profile.to_string());
+    }
+    if profiles.is_empty() {
+        checks.push(Check {
+            name: "cloudflare-named".to_string(),
+            status: CheckStatus::Warn,
+            detail: "default backend is cloudflare-named but no profile is named".to_string(),
+            hint: Some(
+                "pass --profile <name> naming a cloudflare-named profile in the config file"
+                    .to_string(),
+            ),
+        });
+        return checks;
+    }
+    for profile_name in &profiles {
+        match config.profiles.get(profile_name) {
+            None => checks.push(Check {
+                name: format!("cloudflare-named {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "profile '{profile_name}' is not defined in the config file"
+                ),
+                hint: Some(format!(
+                    "add a [profiles.{profile_name}] cloudflare-named profile to the config file"
+                )),
+            }),
+            Some(ProfileConfig::CloudflareNamed(profile)) => {
+                let token_set = std::env::var_os(&profile.api_token_env)
+                    .is_some_and(|value| !value.is_empty());
+                if token_set {
+                    checks.push(Check {
+                        name: format!("cloudflare-named {profile_name}"),
+                        status: CheckStatus::Ok,
+                        detail: format!(
+                            "profile '{profile_name}' exists; environment variable {} is set",
+                            profile.api_token_env
+                        ),
+                        hint: None,
+                    });
+                } else {
+                    checks.push(Check {
+                        name: format!("cloudflare-named {profile_name}"),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "profile '{profile_name}' exists; environment variable {} is not set",
+                            profile.api_token_env
+                        ),
+                        hint: Some(format!(
+                            "set {} to a Cloudflare API token with Cloudflare Tunnel and Zone DNS edit permissions",
+                            profile.api_token_env
+                        )),
+                    });
+                }
+            }
+            Some(other) => checks.push(Check {
+                name: format!("cloudflare-named {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "profile '{profile_name}' is a '{}' profile, not cloudflare-named",
+                    other.kind().as_str()
+                ),
+                hint: Some(format!(
+                    "point profile '{profile_name}' at a cloudflare-named profile in the config file"
+                )),
+            }),
+        }
+    }
+    for svc in &named_services {
+        let anchored = match (&svc.profile, &svc.hostname) {
+            (Some(profile), Some(hostname)) => {
+                config.anchor_allows_hostname(profile, TunnelBackendKind::CloudflareNamed, hostname)
+            }
+            _ => false,
+        };
+        if anchored {
+            checks.push(Check {
+                name: format!("cloudflare-named {}", svc.name),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "service '{}' hostname {} is anchored by profile '{}'",
+                    svc.name,
+                    svc.hostname.as_deref().unwrap_or_default(),
+                    svc.profile.as_deref().unwrap_or_default()
+                ),
+                hint: None,
+            });
+        } else {
+            checks.push(Check {
+                name: format!("cloudflare-named {}", svc.name),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "service '{}' hostname '{}' is not anchored by its config profile",
+                    svc.name,
+                    svc.hostname.as_deref().unwrap_or("(none)")
+                ),
+                hint: Some(format!(
+                    "align the hostname or allowed_hostnames of profile '{}' in the config file with service '{}'",
+                    svc.profile.as_deref().unwrap_or("(none)"),
+                    svc.name
+                )),
+            });
+        }
+    }
+    checks
+}
+
+fn named_binary_check(name: &str, hint: &str) -> Check {
+    match toride_runner::discovery::find_binary(name) {
+        Ok(path) => Check {
+            name: name.to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("found at {}", path.display()),
+            hint: None,
+        },
+        Err(_) => Check {
+            name: name.to_string(),
+            status: CheckStatus::Warn,
+            detail: "not found on PATH".to_string(),
+            hint: Some(hint.to_string()),
+        },
+    }
+}
+
+fn invalid_ssh_field(value: &str) -> bool {
+    value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn sish_profile_problem(profile: &SishProfile) -> Option<String> {
+    if invalid_ssh_field(&profile.host) {
+        return Some("host is empty or invalid".to_string());
+    }
+    if profile.user.as_deref().is_some_and(invalid_ssh_field) {
+        return Some("user is empty or invalid".to_string());
+    }
+    if !is_valid_hostname(&profile.domain) {
+        return Some(format!(
+            "domain '{}' is not a valid hostname",
+            profile.domain
+        ));
+    }
+    None
+}
+
+fn frp_profile_problem(profile: &FrpProfile) -> Option<String> {
+    if profile.server_addr.is_empty()
+        || profile
+            .server_addr
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Some("server_addr is empty or invalid".to_string());
+    }
+    match profile.mode {
+        FrpMode::CustomDomains => match profile.hostname.as_deref() {
+            Some(hostname) if is_valid_hostname(hostname) => None,
+            _ => Some("hostname is missing or not a valid hostname".to_string()),
+        },
+        FrpMode::Subdomain => match profile.subdomain_host.as_deref() {
+            Some(host) if is_valid_hostname(host) => None,
+            _ => Some("subdomain_host is missing or not a valid hostname".to_string()),
+        },
+    }
+}
+
+fn frp_token_check(profile_name: &str, env_name: &str) -> Check {
+    let is_set = std::env::var_os(env_name).is_some_and(|value| !value.is_empty());
+    Check {
+        name: format!("frp token_env {profile_name}"),
+        status: if is_set {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        detail: if is_set {
+            format!("environment variable {env_name} is set")
+        } else {
+            format!("environment variable {env_name} is not set")
+        },
+        hint: (!is_set).then(|| {
+            format!("set {env_name} in the environment of the ft process that spawns frpc")
+        }),
+    }
+}
+
+fn sish_and_frp_checks(config: &Config, services: &[Service]) -> Vec<Check> {
+    let default_kind = match config.default_backend.as_deref() {
+        Some("sish") => Some(TunnelBackendKind::Sish),
+        Some("frp") => Some(TunnelBackendKind::Frp),
+        _ => None,
+    };
+    let need_sish = default_kind == Some(TunnelBackendKind::Sish)
+        || config
+            .profiles
+            .values()
+            .any(|p| p.kind() == TunnelBackendKind::Sish)
+        || services
+            .iter()
+            .any(|s| s.backend == TunnelBackendKind::Sish);
+    let need_frp = default_kind == Some(TunnelBackendKind::Frp)
+        || config
+            .profiles
+            .values()
+            .any(|p| p.kind() == TunnelBackendKind::Frp)
+        || services.iter().any(|s| s.backend == TunnelBackendKind::Frp);
+    if !need_sish && !need_frp {
+        return Vec::new();
+    }
+    let mut checks = Vec::new();
+    if need_sish {
+        checks.push(named_binary_check(
+            "ssh",
+            "install the OpenSSH client (ssh) to use the sish backend",
+        ));
+    }
+    if need_frp {
+        checks.push(named_binary_check(
+            "frpc",
+            "install frpc from https://github.com/fatedier/frp/releases to use the frp backend",
+        ));
+    }
+    for (name, profile) in &config.profiles {
+        match profile {
+            ProfileConfig::Sish(p) => {
+                let problem = sish_profile_problem(p);
+                checks.push(Check {
+                    name: format!("sish profile {name}"),
+                    status: if problem.is_none() {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    detail: problem
+                        .clone()
+                        .unwrap_or_else(|| "profile is valid".to_string()),
+                    hint: problem.map(|_| format!("fix the '{name}' profile in the config file")),
+                });
+            }
+            ProfileConfig::Frp(p) => {
+                let problem = frp_profile_problem(p);
+                checks.push(Check {
+                    name: format!("frp profile {name}"),
+                    status: if problem.is_none() {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Warn
+                    },
+                    detail: problem
+                        .clone()
+                        .unwrap_or_else(|| "profile is valid".to_string()),
+                    hint: problem.map(|_| format!("fix the '{name}' profile in the config file")),
+                });
+                if let Some(env_name) = p.token_env.as_deref() {
+                    checks.push(frp_token_check(name, env_name));
+                }
+            }
+            ProfileConfig::CloudflareNamed(_) => {}
+        }
+    }
+    for svc in services {
+        let (kind, label) = match svc.backend {
+            TunnelBackendKind::Sish => (TunnelBackendKind::Sish, "sish"),
+            TunnelBackendKind::Frp => (TunnelBackendKind::Frp, "frp"),
+            _ => continue,
+        };
+        let Some(profile_name) = svc.profile.as_deref() else {
+            checks.push(Check {
+                name: format!("{label} profile for {}", svc.name),
+                status: CheckStatus::Warn,
+                detail: "no profile is recorded for this service".to_string(),
+                hint: Some(format!(
+                    "kill `{}` and start it again with --profile",
+                    svc.name
+                )),
+            });
+            continue;
+        };
+        match config.profiles.get(profile_name) {
+            None => checks.push(Check {
+                name: format!("{label} profile {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "service '{}' references a profile that is not defined in the config file",
+                    svc.name
+                ),
+                hint: Some(format!(
+                    "define the '{profile_name}' profile in the config file"
+                )),
+            }),
+            Some(found) if found.kind() != kind => checks.push(Check {
+                name: format!("{label} profile {profile_name}"),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "profile '{profile_name}' is a '{}' profile, not '{}'",
+                    found.kind().as_str(),
+                    kind.as_str()
+                ),
+                hint: Some(format!(
+                    "fix the '{profile_name}' profile in the config file"
+                )),
+            }),
+            Some(_) => {}
+        }
+    }
+    checks
+}
 /// True when something accepts connections on `127.0.0.1:port` — shared
 /// `pub(crate)` so one probe copy exists. Blocking is fine for its only
 /// caller: `cmd/proxy.rs`'s single pre-flight probe.
@@ -253,7 +605,7 @@ fn service_checks(
             hint: Some(format!(
                 "check what pid {} is and stop it if it is the command; \
                  `ft kill {}` removes the stale entry (the kill cannot \
-                 signal the command: the worker that owned the group is gone)",
+                 signal the command: the worker that spawned it is gone)",
                 probe.pid, svc.name
             )),
         });
@@ -386,6 +738,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 
@@ -900,5 +1259,294 @@ mod tests {
             probe.port_alive,
             "the port is probed unconditionally, not only for a live pid"
         );
+    }
+
+    fn named_doctor_service(hostname: &str) -> Service {
+        let mut svc = service(ServiceKind::Static);
+        svc.backend = TunnelBackendKind::CloudflareNamed;
+        svc.profile = Some("work".to_string());
+        svc.hostname = Some(hostname.to_string());
+        svc.cf_tunnel_id = Some("tid-1".to_string());
+        svc.cf_zone_id = Some("zone1".to_string());
+        svc
+    }
+
+    fn named_doctor_config(env_name: &str) -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "work".to_string(),
+            ProfileConfig::CloudflareNamed(crate::config::CloudflareNamedProfile {
+                account_id: "acc1".to_string(),
+                zone_id: "zone1".to_string(),
+                hostname: "app.example.com".to_string(),
+                allowed_hostnames: Vec::new(),
+                api_token_env: env_name.to_string(),
+                api_base_url: None,
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn cloudflare_named_checks_are_silent_without_named_configuration() {
+        let checks = cloudflare_named_checks(&Config::default(), &[service(ServiceKind::Static)]);
+        assert!(checks.is_empty(), "{checks:?}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_warn_when_the_env_var_is_missing() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        assert!(
+            checks.iter().any(|check| check.status == CheckStatus::Warn),
+            "{checks:?}"
+        );
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
+        );
+        let joined = checks
+            .iter()
+            .flat_map(|check| std::iter::once(check.detail.as_str()).chain(check.hint.as_deref()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("FT_DOCTOR_NAMED_MISSING_A1"), "{joined}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_never_print_the_env_var_value() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_NAMED_SET_B2", "super-secret-token-value") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_SET_B2");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_SET_B2") };
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
+        );
+        let joined = checks
+            .iter()
+            .flat_map(|check| std::iter::once(check.detail.as_str()).chain(check.hint.as_deref()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("FT_DOCTOR_NAMED_SET_B2"), "{joined}");
+        assert!(!joined.contains("super-secret-token-value"), "{joined}");
+    }
+
+    #[test]
+    fn cloudflare_named_checks_warn_on_an_unanchored_service_hostname() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
+        let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
+        let checks = cloudflare_named_checks(&config, &[named_doctor_service("evil.example.com")]);
+        assert!(
+            checks.iter().any(|check| {
+                check.status == CheckStatus::Warn && check.detail.contains("not anchored")
+            }),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn cloudflare_named_checks_emit_for_a_default_named_profile() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_NAMED_DEFAULT_C3") };
+        let mut config = named_doctor_config("FT_DOCTOR_NAMED_DEFAULT_C3");
+        config.default_backend = Some("work".to_string());
+        let checks = cloudflare_named_checks(&config, &[]);
+        assert!(!checks.is_empty(), "default named profile must emit checks");
+        assert!(
+            checks.iter().all(|check| check.status != CheckStatus::Fail),
+            "{checks:?}"
+        );
+    }
+
+    fn doctor_sish_profile(host: &str) -> ProfileConfig {
+        ProfileConfig::Sish(SishProfile {
+            host: host.to_string(),
+            ssh_port: None,
+            user: None,
+            identity_file: None,
+            domain: "tunnels.example.com".to_string(),
+            allowed_hostnames: Vec::new(),
+        })
+    }
+
+    fn doctor_frp_profile(token_env: Option<&str>) -> ProfileConfig {
+        ProfileConfig::Frp(FrpProfile {
+            server_addr: "frp.example.com".to_string(),
+            server_port: 7000,
+            mode: FrpMode::CustomDomains,
+            subdomain_host: None,
+            hostname: Some("app.example.com".to_string()),
+            allowed_hostnames: Vec::new(),
+            token_env: token_env.map(str::to_string),
+            tls_enable: None,
+            scheme: None,
+        })
+    }
+
+    fn doctor_config(
+        default_backend: Option<&str>,
+        profiles: Vec<(&str, ProfileConfig)>,
+    ) -> Config {
+        Config {
+            default_backend: default_backend.map(str::to_string),
+            profiles: profiles
+                .into_iter()
+                .map(|(name, profile)| (name.to_string(), profile))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn sish_and_frp_checks_emit_nothing_without_either_backend() {
+        let svc = service(ServiceKind::Static);
+        let checks = sish_and_frp_checks(&Config::default(), &[svc]);
+        assert!(
+            checks.is_empty(),
+            "no sish/frp anywhere must stay silent: {checks:?}"
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_include_the_ssh_binary_and_a_valid_profile() {
+        let cfg = doctor_config(
+            None,
+            vec![("home", doctor_sish_profile("sish.example.com"))],
+        );
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        let ssh = find(&checks, "ssh");
+        assert_ne!(ssh.status, CheckStatus::Fail);
+        assert_eq!(find(&checks, "sish profile home").status, CheckStatus::Ok);
+        assert!(
+            checks.iter().all(|c| c.name != "frpc"),
+            "frp must stay silent for a sish-only config: {checks:?}"
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_on_an_invalid_sish_profile() {
+        let cfg = doctor_config(None, vec![("home", doctor_sish_profile("-evil"))]);
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        let profile = find(&checks, "sish profile home");
+        assert_eq!(profile.status, CheckStatus::Warn);
+        assert!(profile.detail.contains("host"), "got: {}", profile.detail);
+        assert!(profile.hint.is_some());
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_when_the_frpc_token_env_is_unset() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_TEST_TOKEN_UNSET_9X7") };
+        let cfg = doctor_config(
+            None,
+            vec![(
+                "frd",
+                doctor_frp_profile(Some("FT_DOCTOR_TEST_TOKEN_UNSET_9X7")),
+            )],
+        );
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        assert_ne!(find(&checks, "frpc").status, CheckStatus::Fail);
+        assert_eq!(find(&checks, "frp profile frd").status, CheckStatus::Ok);
+        let token = find(&checks, "frp token_env frd");
+        assert_eq!(token.status, CheckStatus::Warn);
+        assert!(
+            token.detail.contains("FT_DOCTOR_TEST_TOKEN_UNSET_9X7"),
+            "the warning must name the env var: {}",
+            token.detail
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_accept_a_set_token_env_without_printing_its_value() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_DOCTOR_TEST_TOKEN_SET_9X7", "doctor-secret-value-xyz") };
+        let cfg = doctor_config(
+            None,
+            vec![(
+                "frd",
+                doctor_frp_profile(Some("FT_DOCTOR_TEST_TOKEN_SET_9X7")),
+            )],
+        );
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_DOCTOR_TEST_TOKEN_SET_9X7") };
+        let token = find(&checks, "frp token_env frd");
+        assert_eq!(token.status, CheckStatus::Ok);
+        assert!(
+            !token.detail.contains("doctor-secret-value-xyz"),
+            "the token value must never be printed: {}",
+            token.detail
+        );
+        assert!(
+            token
+                .hint
+                .as_deref()
+                .is_none_or(|hint| !hint.contains("doctor-secret-value-xyz")),
+            "the token value must never be printed: {:?}",
+            token.hint
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_on_a_missing_service_profile() {
+        let cfg = doctor_config(None, vec![("frd", doctor_frp_profile(None))]);
+        let mut svc = service(ServiceKind::Static);
+        svc.backend = TunnelBackendKind::Frp;
+        svc.profile = Some("ghost".to_string());
+        let checks = sish_and_frp_checks(&cfg, &[svc]);
+        let ghost = find(&checks, "frp profile ghost");
+        assert_eq!(ghost.status, CheckStatus::Warn);
+        assert!(
+            ghost.detail.contains("not defined"),
+            "got: {}",
+            ghost.detail
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_follow_the_default_backend_alone() {
+        let cfg = doctor_config(Some("frp"), vec![]);
+        let checks = sish_and_frp_checks(&cfg, &[]);
+        assert_ne!(find(&checks, "frpc").status, CheckStatus::Fail);
+        assert!(
+            checks.iter().all(|c| c.name != "ssh"),
+            "ssh must stay silent for an frp default: {checks:?}"
+        );
+    }
+
+    #[test]
+    fn sish_and_frp_checks_warn_when_a_sish_service_records_no_profile() {
+        let mut svc = service(ServiceKind::Static);
+        svc.backend = TunnelBackendKind::Sish;
+        let checks = sish_and_frp_checks(&Config::default(), &[svc]);
+        assert_ne!(find(&checks, "ssh").status, CheckStatus::Fail);
+        let profile = find(&checks, "sish profile for alpha");
+        assert_eq!(profile.status, CheckStatus::Warn);
     }
 }

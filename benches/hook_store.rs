@@ -2,14 +2,22 @@
 // modules compile while their #[test] fns stay dead, tripping both allows.
 #![allow(dead_code, unused_imports)]
 
+#[path = "../src/backend.rs"]
+mod backend;
 #[path = "../src/cli.rs"]
 mod cli;
+#[path = "../src/cloudflare_api.rs"]
+mod cloudflare_api;
 #[path = "../src/cloudflared.rs"]
 mod cloudflared;
 #[path = "../src/cmd/mod.rs"]
 mod cmd;
+#[path = "../src/config.rs"]
+mod config;
 #[path = "../src/error.rs"]
 mod error;
+#[path = "../src/frp.rs"]
+mod frp;
 #[path = "../src/fsutil.rs"]
 mod fsutil;
 #[path = "../src/model.rs"]
@@ -26,6 +34,8 @@ mod proc;
 mod registry;
 #[path = "../src/server/mod.rs"]
 mod server;
+#[path = "../src/sish.rs"]
+mod sish;
 #[path = "../src/spawn.rs"]
 mod spawn;
 #[path = "../src/state.rs"]

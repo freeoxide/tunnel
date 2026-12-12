@@ -1,21 +1,21 @@
-//! The `prune` command: reconcile the registry with reality — remove entries
-//! whose worker no longer exists and best-effort reap an orphaned cloudflared
-//! (PDEATHSIG does not survive a host reboot); in-grace pid-0 entries are kept.
+use std::path::PathBuf;
 
 use crate::error::Result;
-use crate::model::Registry;
-use crate::proc;
+use crate::model::{Registry, TunnelBackendKind};
+use crate::proc::{self, ProcessIdentity};
 use crate::state::StateDir;
 
 struct Reconciliation {
     stale_names: Vec<String>,
-    orphans_to_reap: Vec<u32>,
+    orphans_to_reap: Vec<(u32, ProcessIdentity)>,
+    frp_configs: Vec<PathBuf>,
 }
 
 fn classify(reg: &mut Registry) -> Reconciliation {
     let mut keep = Vec::new();
     let mut stale_names = Vec::new();
     let mut orphans_to_reap = Vec::new();
+    let mut frp_configs = Vec::new();
     for s in std::mem::take(&mut reg.services) {
         let is_stale = if s.worker_pid != 0 {
             if s.foreground {
@@ -27,10 +27,14 @@ fn classify(reg: &mut Registry) -> Reconciliation {
             !s.start_in_progress()
         };
         if is_stale {
-            if let Some(tpid) = s.tunnel_pid
-                && proc::pid_matches(tpid, "cloudflared")
-            {
-                orphans_to_reap.push(tpid);
+            if let Some(tpid) = s.tunnel_pid {
+                let identity = s.process_identity_for_dir(&s.state_dir);
+                if proc::pid_matches_identity(tpid, &identity) {
+                    orphans_to_reap.push((tpid, identity));
+                }
+            }
+            if s.backend == TunnelBackendKind::Frp {
+                frp_configs.push(s.state_dir.join("frpc.toml"));
             }
             stale_names.push(s.name);
         } else {
@@ -41,6 +45,7 @@ fn classify(reg: &mut Registry) -> Reconciliation {
     Reconciliation {
         stale_names,
         orphans_to_reap,
+        frp_configs,
     }
 }
 
@@ -52,8 +57,11 @@ pub async fn run() -> Result<()> {
 
     // Best-effort reap OUTSIDE the registry lock: signalling never blocks
     // other `ft` invocations and a reap failure can't roll back the prune.
-    for pid in &rec.orphans_to_reap {
-        proc::terminate_orphan(*pid);
+    for (pid, identity) in &rec.orphans_to_reap {
+        proc::terminate_orphan_with(*pid, identity).await;
+    }
+    for path in &rec.frp_configs {
+        let _ = std::fs::remove_file(path);
     }
 
     if rec.stale_names.is_empty() {
@@ -90,6 +98,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

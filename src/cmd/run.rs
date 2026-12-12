@@ -1,14 +1,11 @@
-//! The RUN command: `ft run --port <p> -- <command>` spawns the command,
-//! waits for it to listen, then registers a worker owning BOTH the command
-//! child and the tunnel; on timeout everything is torn down, nothing stays.
-
 use std::ffi::OsString;
 use std::time::Instant;
 
 use anyhow::{bail, ensure};
 
 use super::{POLL_INTERVAL, POLL_TIMEOUT, doctor, start};
-use crate::cloudflared;
+use crate::cli::BackendArgs;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::{Registry, Service, ServiceKind};
 use crate::output;
@@ -21,6 +18,7 @@ pub async fn run(
     port: u16,
     name: Option<String>,
     foreground: bool,
+    backend_args: BackendArgs,
     command: &[OsString],
 ) -> Result<()> {
     // Refuse before touching any state: clap parses a trailing `--` with
@@ -38,9 +36,10 @@ pub async fn run(
     );
 
     if foreground {
-        crate::cmd::start::run_foreground_with_command(name, Some(port), command).await
+        crate::cmd::start::run_foreground_with_command(name, Some(port), command, backend_args)
+            .await
     } else {
-        run_background(port, name, command).await
+        run_background(port, name, backend_args, command).await
     }
 }
 
@@ -52,15 +51,27 @@ fn command_display(command: &[OsString]) -> String {
         .join(" ")
 }
 
-async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -> Result<()> {
+async fn run_background(
+    port: u16,
+    name: Option<String>,
+    backend_args: BackendArgs,
+    command: &[OsString],
+) -> Result<()> {
     let state = StateDir::new()?;
 
-    // Looked up BEFORE reserving: a missing binary leaves no half-started entry.
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("run-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name) = start::reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match start::reserve_entry(
         &state,
         ServiceKind::Run,
         None,
@@ -70,16 +81,57 @@ async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -
         0,
         false,
         Default::default(),
-    )?;
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        start::remove_reservation(&state, id);
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     let worker_pid = match spawn::spawn_worker_with_command(id, &name, None, port, command) {
         Ok(pid) => pid,
         Err(e) => {
             start::remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    start::record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = start::record_worker_pid(&state, id, worker_pid) {
+        start::teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
     // Shared mtime-gated loop + one extra condition: cloudflared connects
     // lazily — the command must actually be listening.
@@ -99,10 +151,35 @@ async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -
             .ok();
         let snapshot: Option<Option<Service>> = if new_mtime != last_mtime {
             last_mtime = new_mtime;
-            Some(Registry::load(&state)?.find(&id.to_string()).cloned())
+            Some(match Registry::load(&state) {
+                Ok(reg) => reg.find(&id.to_string()).cloned(),
+                Err(e) => {
+                    start::teardown(&state, id, worker_pid, "registry read error").await;
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
+            })
         } else {
             if !proc::pid_alive(worker_pid) {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             None
         };
@@ -116,16 +193,39 @@ async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -
                 }
             }
             Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             Some(None) => {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
     start::teardown(&state, id, worker_pid, "URL timeout").await;
+    if let Some(b) = &bootstrap {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
     let reason = last_reason(&state, &name);
     if origin_up {
         bail!("timed out waiting for the tunnel URL{reason}")
@@ -178,5 +278,22 @@ mod tests {
             command_display(&["npm".into(), "run".into(), "dev".into()]),
             "npm run dev"
         );
+    }
+
+    #[test]
+    fn last_reason_prefers_worker_log_then_tunnel_log_then_empty() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().join("ft-state"));
+        state.ensure().expect("ensure state");
+        state.ensure_service_dir("svc").expect("ensure service dir");
+        std::fs::write(state.worker_log("svc"), "worker-first\nw-last\n")
+            .expect("write worker log");
+        std::fs::write(state.tunnel_log("svc"), "tunnel-first\nt-last\n")
+            .expect("write tunnel log");
+        assert_eq!(last_reason(&state, "svc"), ":\n  w-last");
+        std::fs::remove_file(state.worker_log("svc")).expect("remove worker log");
+        assert_eq!(last_reason(&state, "svc"), ":\n  t-last");
+        std::fs::remove_file(state.tunnel_log("svc")).expect("remove tunnel log");
+        assert_eq!(last_reason(&state, "svc"), "");
     }
 }

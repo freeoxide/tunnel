@@ -1,6 +1,3 @@
-//! State dir + derived paths (`$XDG_STATE_HOME/freeoxide/tunnel`). The suffix
-//! is hand-built: `directories` v6 ignores `organization` on Linux.
-
 use crate::error::Result;
 use anyhow::Context;
 use directories::BaseDirs;
@@ -13,7 +10,8 @@ pub struct StateDir {
 }
 
 impl StateDir {
-    /// Locate the state directory for Freeoxide Tunnel.
+    /// Locate the state directory for Freeoxide Tunnel (`directories` v6
+    /// ignores `organization` on Linux, so the suffix is hand-built).
     pub fn new() -> Result<Self> {
         let root = state_base()?.join("freeoxide").join("tunnel");
         Ok(Self { root })
@@ -59,6 +57,18 @@ impl StateDir {
         self.service_dir(name).join("tunnel.log")
     }
 
+    pub fn cloudflare_token_path(&self, name: &str) -> PathBuf {
+        self.service_dir(name).join("cloudflare-token")
+    }
+
+    pub fn cloudflare_pidfile_path(&self, name: &str) -> PathBuf {
+        self.service_dir(name).join("cloudflared.pid")
+    }
+
+    pub fn frpc_config_path(&self, name: &str) -> PathBuf {
+        self.service_dir(name).join("frpc.toml")
+    }
+
     /// Create the tree, owner-only (0700) — registry/logs must not be
     /// others-readable; pre-existing dirs are re-sealed.
     pub fn ensure(&self) -> Result<()> {
@@ -82,6 +92,37 @@ impl StateDir {
             .with_context(|| format!("creating service directory for '{name}'"))?;
         Ok(dir)
     }
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    if let Some(v) = std::env::var_os("FT_CONFIG").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(v);
+        if !p.is_absolute() {
+            return std::path::absolute(&p).context("resolving relative FT_CONFIG");
+        }
+        return Ok(p);
+    }
+    #[cfg(windows)]
+    let base = BaseDirs::new()
+        .context("could not determine a home directory for config storage")?
+        .config_dir()
+        .to_path_buf();
+    #[cfg(not(windows))]
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        Some(xdg) => {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                p
+            } else {
+                std::path::absolute(&p).context("resolving relative XDG_CONFIG_HOME")?
+            }
+        }
+        None => BaseDirs::new()
+            .context("could not determine a home directory for config storage")?
+            .home_dir()
+            .join(".config"),
+    };
+    Ok(base.join("freeoxide").join("tunnel").join("config.toml"))
 }
 
 fn state_base() -> Result<PathBuf> {

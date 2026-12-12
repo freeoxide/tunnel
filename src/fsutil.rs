@@ -1,6 +1,3 @@
-//! Private file/dir creation: Unix owner-only (0600/0700 — logs can hold
-//! request URIs/paths); Windows plain creates (profile-dir ACL, no chmod).
-
 use std::path::Path;
 
 use anyhow::Context;

@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::model::{Registry, Service};
+use crate::model::{Registry, Service, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -19,7 +19,7 @@ fn teardown_kind(service: &Service) -> TeardownKind {
 }
 
 enum KillPlan {
-    Remove(Service),
+    Remove(Box<Service>),
     Starting(String),
 }
 
@@ -29,7 +29,7 @@ fn plan_kill(reg: &mut Registry, target: &str) -> Option<KillPlan> {
         return Some(KillPlan::Starting(svc.name));
     }
     reg.remove(svc.id);
-    Some(KillPlan::Remove(svc))
+    Some(KillPlan::Remove(Box::new(svc)))
 }
 
 /// Stop the target and remove its entry — atomically, before any signalling.
@@ -57,48 +57,18 @@ pub async fn run(target: String) -> Result<()> {
         None => bail!("no service matches '{target}'"),
     };
 
+    let outcome = teardown_service(&state, &service).await;
     match teardown_kind(&service) {
         TeardownKind::ForegroundDirect => {
-            let worker_ours = proc::pid_matches(service.worker_pid, "--foreground");
-            let tunnel_ours = service
-                .tunnel_pid
-                .map(|p| proc::pid_matches(p, "cloudflared"))
-                .unwrap_or(false);
-            if worker_ours {
-                proc::terminate_foreground(service.worker_pid);
-            }
-            if let Some(p) = service.tunnel_pid
-                && tunnel_ours
-            {
-                proc::terminate_orphan(p);
-            }
-            if worker_ours {
+            if outcome.worker_ours {
                 output::print_stopped(&service.name);
             } else {
                 output::print_removed_stale(&service.name);
             }
         }
         TeardownKind::BackgroundGroup => {
-            // cloudflared lives in the worker's group, so the group kill
-            // reaches both.
-            let worker_alive = proc::pid_matches(service.worker_pid, "run-worker");
-            let cloudflared_alive = service
-                .tunnel_pid
-                .map(|p| proc::pid_matches(p, "cloudflared"))
-                .unwrap_or(false);
-
-            if worker_alive || cloudflared_alive {
-                proc::shutdown_process_group(service.worker_pid).await;
-            }
-
-            let still_worker = proc::pid_matches(service.worker_pid, "run-worker");
-            let still_cloudflared = service
-                .tunnel_pid
-                .map(|p| proc::pid_matches(p, "cloudflared"))
-                .unwrap_or(false);
-
-            if worker_alive {
-                if still_worker || still_cloudflared {
+            if outcome.worker_ours {
+                if outcome.still_alive {
                     println!(
                         "Sent kill signal to {} (a process may still be exiting).",
                         service.name
@@ -111,7 +81,84 @@ pub async fn run(target: String) -> Result<()> {
             }
         }
     }
+    if service.backend == TunnelBackendKind::CloudflareNamed {
+        let tunnel_id = service.cf_tunnel_id.clone().unwrap_or_else(|| {
+            Registry::load(&state)
+                .ok()
+                .and_then(|reg| {
+                    reg.tunnels
+                        .iter()
+                        .find(|tunnel| tunnel.name == service.name)
+                        .map(|tunnel| tunnel.cf_tunnel_id.clone())
+                })
+                .unwrap_or_default()
+        });
+        if tunnel_id.is_empty() {
+            println!(
+                "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
+                service.name
+            );
+        } else {
+            println!(
+                "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {}' to remove it.",
+                service.name
+            );
+        }
+    }
     Ok(())
+}
+
+pub(crate) struct TeardownOutcome {
+    pub worker_ours: bool,
+    pub still_alive: bool,
+}
+
+pub(crate) async fn teardown_service(state: &StateDir, svc: &Service) -> TeardownOutcome {
+    let identity = svc.process_identity(state);
+    let outcome = match teardown_kind(svc) {
+        TeardownKind::ForegroundDirect => {
+            let worker_ours = proc::pid_matches(svc.worker_pid, "--foreground");
+            let tunnel_ours = svc
+                .tunnel_pid
+                .map(|p| proc::pid_matches_identity(p, &identity))
+                .unwrap_or(false);
+            if worker_ours {
+                proc::terminate_foreground(svc.worker_pid);
+            }
+            if let Some(p) = svc.tunnel_pid
+                && tunnel_ours
+            {
+                proc::terminate_orphan_with(p, &identity).await;
+            }
+            TeardownOutcome {
+                worker_ours,
+                still_alive: false,
+            }
+        }
+        TeardownKind::BackgroundGroup => {
+            let worker_alive = proc::pid_matches(svc.worker_pid, "run-worker");
+            let tunnel_alive = svc
+                .tunnel_pid
+                .map(|p| proc::pid_matches_identity(p, &identity))
+                .unwrap_or(false);
+            if worker_alive || tunnel_alive {
+                proc::shutdown_process_group(svc.worker_pid).await;
+            }
+            let still_worker = proc::pid_matches(svc.worker_pid, "run-worker");
+            let still_tunnel = svc
+                .tunnel_pid
+                .map(|p| proc::pid_matches_identity(p, &identity))
+                .unwrap_or(false);
+            TeardownOutcome {
+                worker_ours: worker_alive,
+                still_alive: still_worker || still_tunnel,
+            }
+        }
+    };
+    if svc.backend == TunnelBackendKind::Frp {
+        let _ = std::fs::remove_file(state.frpc_config_path(&svc.name));
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -137,6 +184,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp"),
             foreground,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

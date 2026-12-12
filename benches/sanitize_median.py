@@ -152,6 +152,12 @@ def main() -> int:
     parser.add_argument("--ft", required=True, help="path to the ft binary to measure")
     parser.add_argument("--zombies", type=int, default=5, help="double-probe services per run")
     parser.add_argument("--runs", type=int, default=31, help="sanitize runs in the median")
+    parser.add_argument(
+        "--max-median-s",
+        type=float,
+        default=None,
+        help="fail (exit 1) when MEDIAN_S exceeds this many seconds",
+    )
     args = parser.parse_args()
 
     ft = os.path.abspath(args.ft)
@@ -207,7 +213,15 @@ def main() -> int:
             print(f"FIRST_RUN_OUTPUT={first_output!r}")
         print(f"VERSION_S={statistics.median(version_times):.3f}")
         print(f"LS_S={statistics.median(ls_times):.3f}")
-        print(f"MEDIAN_S={statistics.median(sanitize_times):.3f}", flush=True)
+        median = statistics.median(sanitize_times)
+        print(f"MEDIAN_S={median:.3f}", flush=True)
+        if args.max_median_s is not None and median > args.max_median_s:
+            print(
+                f"error: MEDIAN_S={median:.3f}s exceeds "
+                f"--max-median-s {args.max_median_s}",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     finally:
         shutil.rmtree(xdg_root, ignore_errors=True)

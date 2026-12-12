@@ -1,22 +1,16 @@
-//! The DROP command: `ft drop <dir>` runs an ft-owned upload-receiver origin
-//! behind a Quick Tunnel. Sensitive directories are refused unconditionally,
-//! and one bucket has one owner (a second drop on it is refused).
-
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use anyhow::{Context, bail, ensure};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::Mutex;
 
 use super::{POLL_INTERVAL, POLL_TIMEOUT};
-use crate::cloudflared;
+use crate::backend::{DrainSink, TunnelSpec};
+use crate::cli::BackendArgs;
 use crate::cmd::start::{
-    EntryGuard, SERVER_SHUTDOWN_TIMEOUT, drain_and_announce, fail_start, fail_timeout,
-    is_sensitive_dir, remove_reservation, resolve_dir, teardown,
+    EntryGuard, SERVER_SHUTDOWN_TIMEOUT, fail_start, fail_timeout, is_sensitive_dir,
+    remove_reservation, resolve_dir, teardown,
 };
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::{Registry, Service, ServiceKind};
 use crate::name;
@@ -34,6 +28,7 @@ pub async fn run(
     foreground: bool,
     token: Option<String>,
     max_size: Option<u64>,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let dir = resolve_dir(&dir)?;
     ensure!(
@@ -59,9 +54,9 @@ pub async fn run(
     let max_size = max_size.unwrap_or(drop_server::DEFAULT_MAX_SIZE);
 
     if foreground {
-        run_foreground(dir, port, name, token, max_size).await
+        run_foreground(dir, port, name, token, max_size, backend_args).await
     } else {
-        run_background(dir, port, name, token, max_size).await
+        run_background(dir, port, name, token, max_size, backend_args).await
     }
 }
 
@@ -82,17 +77,62 @@ async fn run_background(
     name: Option<String>,
     token: String,
     max_size: u64,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let state = StateDir::new()?;
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("drop-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name, service_dir) = reserve_entry(&state, &dir, port, name, 0, false)?;
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name, service_dir) = match reserve_entry(
+        &state,
+        &dir,
+        port,
+        name,
+        0,
+        false,
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(triple) => triple,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        remove_reservation(&state, id);
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     if let Err(e) = drop_server::store_token(&service_dir, &token) {
         remove_reservation(&state, id);
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
         return Err(e)
             .with_context(|| format!("storing the drop token in {}", service_dir.display()));
     }
@@ -101,14 +141,30 @@ async fn run_background(
         Ok(pid) => pid,
         Err(e) => {
             remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    Registry::update(&state, |reg| {
+    if let Err(e) = Registry::update(&state, |reg| {
         if let Some(svc) = reg.find_mut(&id.to_string()) {
             svc.worker_pid = worker_pid;
         }
-    })?;
+    }) {
+        teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
     let registry_path = state.registry_path();
     let mut last_mtime = std::fs::metadata(&registry_path)
@@ -129,12 +185,31 @@ async fn run_background(
                 Ok(reg) => Some(reg.find(&id.to_string()).cloned()),
                 Err(e) => {
                     teardown(&state, id, worker_pid, "registry read error").await;
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
                     return Err(e).context("re-reading the registry during the drop start poll");
                 }
             }
         } else {
             if !proc::pid_alive(worker_pid) {
-                return fail_start(&state, id, &name, worker_pid).await;
+                let result = fail_start(&state, id, &name, worker_pid).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             None
         };
@@ -146,18 +221,45 @@ async fn run_background(
                 return Ok(());
             }
             Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
-                return fail_start(&state, id, &name, worker_pid).await;
+                let result = fail_start(&state, id, &name, worker_pid).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             Some(None) => {
-                return fail_start(&state, id, &name, worker_pid).await;
+                let result = fail_start(&state, id, &name, worker_pid).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-    fail_timeout(&state, id, &name, worker_pid).await
+    let result = fail_timeout(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve_entry(
     state: &StateDir,
     dir: &Path,
@@ -165,6 +267,9 @@ fn reserve_entry(
     name: Option<String>,
     worker_pid: u32,
     foreground: bool,
+    backend_args: &BackendArgs,
+    config: &Config,
+    bootstrap: Option<crate::backend::NamedBootstrap>,
 ) -> Result<(u64, String, PathBuf)> {
     Registry::update(state, |reg| -> Result<(u64, String, PathBuf)> {
         if let Some(other) = find_drop_dir_conflict(reg, dir) {
@@ -186,6 +291,20 @@ fn reserve_entry(
         };
         let service_dir = state.ensure_service_dir(&name)?;
         let id = reg.allocate_id();
+        let resolved = crate::backend::resolve_backend(backend_args, config, &name, id)?;
+        if let Some(b) = &bootstrap
+            && let Some(profile) = resolved.profile()
+            && let Some(hostname) = resolved.hostname()
+        {
+            reg.upsert_remote_tunnel(crate::model::RemoteTunnel {
+                name: name.clone(),
+                profile: profile.to_string(),
+                hostname: hostname.to_string(),
+                cf_tunnel_id: b.tunnel_id.clone(),
+                cf_zone_id: b.zone_id.clone(),
+                cf_dns_record_id: b.dns_record_id.clone(),
+            });
+        }
         reg.services.push(Service {
             id,
             name: name.clone(),
@@ -201,6 +320,25 @@ fn reserve_entry(
             created_at: crate::model::now_utc(),
             state_dir: service_dir.clone(),
             foreground,
+            backend: resolved.kind(),
+            profile: resolved.profile().map(str::to_string),
+            hostname: resolved.hostname().map(str::to_string),
+            subdomain: resolved.subdomain().map(str::to_string),
+            cf_tunnel_id: bootstrap
+                .as_ref()
+                .map(|b| b.tunnel_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
+                    _ => None,
+                }),
+            cf_zone_id: bootstrap
+                .as_ref()
+                .map(|b| b.zone_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
+                    _ => None,
+                }),
+            cf_dns_record_id: bootstrap.and_then(|b| b.dns_record_id.clone()),
         });
         Ok((id, name, service_dir))
     })?
@@ -230,37 +368,102 @@ async fn run_foreground(
     name: Option<String>,
     token: String,
     max_size: u64,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     use crate::server::static_server;
 
     let state = StateDir::new()?;
     state.ensure()?;
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("drop-{port}"));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
-    let (id, name, service_dir) =
-        reserve_entry(&state, &dir, port, name, std::process::id(), true)?;
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name, service_dir) = match reserve_entry(
+        &state,
+        &dir,
+        port,
+        name,
+        std::process::id(),
+        true,
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(triple) => triple,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     let _entry = EntryGuard::new(state.clone(), id);
 
-    drop_server::store_token(&service_dir, &token)
-        .with_context(|| format!("storing the drop token in {}", service_dir.display()))?;
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
-    let tunnel_log = state.tunnel_log(&name);
-    let log_writer = Arc::new(Mutex::new(
-        crate::fsutil::open_private_append_async(&tunnel_log)
-            .await
-            .with_context(|| format!("opening tunnel log {}", tunnel_log.display()))?,
-    ));
+    if let Err(e) = drop_server::store_token(&service_dir, &token) {
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e)
+            .with_context(|| format!("storing the drop token in {}", service_dir.display()));
+    }
 
     // Install the SIGTERM handler BEFORE spawning server + cloudflared: on
     // failure the `?` leaves only the guard-protected entry, no orphans.
     #[cfg(unix)]
-    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing SIGTERM handler")?;
+    let mut sig_term =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(handler) => handler,
+            Err(e) => {
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return Err(e).context("installing SIGTERM handler");
+            }
+        };
 
-    let store = DropStore::open(&dir, token.clone(), max_size, drop_server::MAX_TOTAL_STORE)
-        .with_context(|| format!("opening the drop bucket at {}", dir.display()))?;
+    let store = match DropStore::open(&dir, token.clone(), max_size, drop_server::MAX_TOTAL_STORE) {
+        Ok(store) => store,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e).with_context(|| format!("opening the drop bucket at {}", dir.display()));
+        }
+    };
     let router = drop_server::router(store);
     let mut server_handle = tokio::spawn(async move {
         if let Err(e) = static_server::serve(router, port).await {
@@ -270,45 +473,59 @@ async fn run_foreground(
 
     output::print_drop_token(&token, &format!("http://127.0.0.1:{port}"));
 
-    let mut child = match cloudflared::spawn(port) {
-        Ok(c) => c,
+    let resolved = match crate::backend::resolve_backend(&backend_args, &config, &name, id) {
+        Ok(resolved) => resolved,
         Err(e) => {
             server_handle.abort();
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    let tunnel_pid = child.id();
-
-    let found = Arc::new(AtomicBool::new(false));
-    let mut tasks = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(out).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
-    if let Some(err) = child.stderr.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(err).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
+    let spec = TunnelSpec {
+        service_id: id,
+        name: name.clone(),
+        local_port: port,
+        service_dir: service_dir.clone(),
+        tunnel_log: state.tunnel_log(&name),
+    };
+    let mut session = match crate::backend::spawn_and_drain(
+        &state,
+        &resolved,
+        &spec,
+        DrainSink::LogAndPrint {
+            name: name.clone(),
+            local_port: port,
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            server_handle.abort();
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -326,7 +543,7 @@ async fn run_foreground(
     };
     #[cfg(not(unix))]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -339,15 +556,9 @@ async fn run_foreground(
         }
     };
 
-    // If cloudflared may still be alive, shut it down and reap it (on
-    // ChildExited the select's wait() already reaped it).
-    if matches!(exit_reason, ReaderExit::Signal) {
-        cloudflared::shutdown(tunnel_pid, &mut child).await;
-    }
-
-    for task in tasks {
-        task.abort();
-    }
+    session
+        .shutdown(matches!(exit_reason, ReaderExit::Signal))
+        .await;
 
     match tokio::time::timeout(SERVER_SHUTDOWN_TIMEOUT, &mut server_handle).await {
         Ok(_) => {}
@@ -384,6 +595,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 
@@ -398,6 +616,7 @@ mod tests {
         Registry {
             next_id: services.len() as u64 + 1,
             services,
+            tunnels: Vec::new(),
         }
     }
 

@@ -1,14 +1,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{POLL_INTERVAL, POLL_TIMEOUT};
-use crate::cloudflared;
+use crate::backend::{DrainSink, TunnelSpec};
+use crate::cli::BackendArgs;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::{Registry, Service, ServiceKind, StaticFlags};
 use crate::name;
@@ -33,6 +34,7 @@ pub async fn run(
     foreground: bool,
     yes: bool,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let dir = resolve_dir(&dir)?;
@@ -45,9 +47,9 @@ pub async fn run(
     }
 
     if foreground {
-        run_foreground_with_options(dir.as_path(), name, port, static_flags).await
+        run_foreground_with_options(dir.as_path(), name, port, static_flags, backend_args).await
     } else {
-        run_background(&dir, name, port, static_flags).await
+        run_background(&dir, name, port, static_flags, backend_args).await
     }
 }
 
@@ -57,7 +59,7 @@ fn confirm_sensitive(dir: &Path, yes: bool) -> Result<()> {
     }
     use std::io::{IsTerminal, Write};
     eprintln!(
-        "[!] Publishing '{}' to the PUBLIC internet via a Cloudflare Quick Tunnel.",
+        "[!] Publishing '{}' to the PUBLIC internet via a public tunnel.",
         dir.display()
     );
     eprintln!("    Anyone with the URL can read its contents. Dotfiles are refused by default.");
@@ -110,16 +112,29 @@ pub(crate) fn is_sensitive_dir(dir: &Path) -> bool {
         None => true,
     };
 
-    let state_overlapped = match crate::state::StateDir::new() {
-        Ok(state) => {
-            let root =
-                std::fs::canonicalize(state.root()).unwrap_or_else(|_| state.root().to_path_buf());
-            dir == root || dir.starts_with(&root) || root.starts_with(&dir)
-        }
+    let state_overlap = match crate::state::StateDir::new() {
+        Ok(state) => state_overlapped(&dir, state.root()),
         Err(_) => true,
     };
 
-    home_overlapped || state_overlapped
+    home_overlapped || state_overlap
+}
+
+fn canonicalize_ancestor(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            return match path.strip_prefix(ancestor) {
+                Ok(suffix) => canonical.join(suffix),
+                Err(_) => canonical,
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+fn state_overlapped(dir: &Path, root: &Path) -> bool {
+    let root = canonicalize_ancestor(root);
+    dir == root || dir.starts_with(&root) || root.starts_with(dir)
 }
 
 pub(crate) fn resolve_dir(dir: &Path) -> Result<PathBuf> {
@@ -147,6 +162,7 @@ async fn run_background(
     name: Option<String>,
     port: Option<u16>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let state = StateDir::new()?;
 
@@ -162,11 +178,19 @@ async fn run_background(
         None => port::allocate_free_port()?,
     };
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| name::generate_name(dir));
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
 
     state.ensure()?;
 
-    let (id, name) = reserve_entry(
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
+
+    let (id, name) = match reserve_entry(
         &state,
         ServiceKind::Static,
         Some(dir),
@@ -176,18 +200,65 @@ async fn run_background(
         0,
         false,
         static_flags,
-    )?;
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
+
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        remove_reservation(&state, id);
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     let worker_pid = match spawn::spawn_worker(id, &name, Some(dir), port) {
         Ok(pid) => pid,
         Err(e) => {
             remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = record_worker_pid(&state, id, worker_pid) {
+        teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
-    poll_for_url(&state, id, &name, worker_pid).await
+    let result = poll_for_url(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    result
 }
 
 /// Reserve name, id, and entry atomically under the registry lock — shared
@@ -204,6 +275,9 @@ pub(crate) fn reserve_entry(
     worker_pid: u32,
     foreground: bool,
     static_flags: StaticFlags,
+    backend_args: &BackendArgs,
+    config: &Config,
+    bootstrap: Option<crate::backend::NamedBootstrap>,
 ) -> Result<(u64, String)> {
     Registry::update(state, |reg| -> Result<(u64, String)> {
         let name = match &name {
@@ -216,6 +290,20 @@ pub(crate) fn reserve_entry(
         };
         let service_dir = state.ensure_service_dir(&name)?;
         let id = reg.allocate_id();
+        let resolved = crate::backend::resolve_backend(backend_args, config, &name, id)?;
+        if let Some(b) = &bootstrap
+            && let Some(profile) = resolved.profile()
+            && let Some(hostname) = resolved.hostname()
+        {
+            reg.upsert_remote_tunnel(crate::model::RemoteTunnel {
+                name: name.clone(),
+                profile: profile.to_string(),
+                hostname: hostname.to_string(),
+                cf_tunnel_id: b.tunnel_id.clone(),
+                cf_zone_id: b.zone_id.clone(),
+                cf_dns_record_id: b.dns_record_id.clone(),
+            });
+        }
         reg.services.push(Service {
             id,
             name: name.clone(),
@@ -231,6 +319,25 @@ pub(crate) fn reserve_entry(
             created_at: crate::model::now_utc(),
             state_dir: service_dir,
             foreground,
+            backend: resolved.kind(),
+            profile: resolved.profile().map(str::to_string),
+            hostname: resolved.hostname().map(str::to_string),
+            subdomain: resolved.subdomain().map(str::to_string),
+            cf_tunnel_id: bootstrap
+                .as_ref()
+                .map(|b| b.tunnel_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
+                    _ => None,
+                }),
+            cf_zone_id: bootstrap
+                .as_ref()
+                .map(|b| b.zone_id.clone())
+                .or(match &resolved {
+                    crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
+                    _ => None,
+                }),
+            cf_dns_record_id: bootstrap.and_then(|b| b.dns_record_id.clone()),
         });
         Ok((id, name))
     })?
@@ -409,8 +516,9 @@ pub(crate) async fn run_foreground(
     dir: Option<&Path>,
     name: Option<String>,
     port: Option<u16>,
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(dir, name, port, None, StaticFlags::default()).await
+    run_foreground_inner(dir, name, port, None, StaticFlags::default(), backend_args).await
 }
 
 /// `ft <dir> --foreground` with static-origin flags applied to the server
@@ -420,8 +528,9 @@ pub(crate) async fn run_foreground_with_options(
     name: Option<String>,
     port: Option<u16>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(Some(dir), name, port, None, static_flags).await
+    run_foreground_inner(Some(dir), name, port, None, static_flags, backend_args).await
 }
 
 /// `ft run --port <p> -- <cmd> --foreground`: `ft` spawns `command` (PORT
@@ -430,8 +539,17 @@ pub(crate) async fn run_foreground_with_command(
     name: Option<String>,
     port: Option<u16>,
     command: &[OsString],
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(None, name, port, Some(command), StaticFlags::default()).await
+    run_foreground_inner(
+        None,
+        name,
+        port,
+        Some(command),
+        StaticFlags::default(),
+        backend_args,
+    )
+    .await
 }
 
 async fn run_foreground_inner(
@@ -440,6 +558,7 @@ async fn run_foreground_inner(
     port: Option<u16>,
     command: Option<&[OsString]>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     use crate::server::static_server;
     use tokio::sync::Mutex;
@@ -479,16 +598,22 @@ async fn run_foreground_inner(
         },
     };
 
-    cloudflared::ensure_installed()?;
-
     let base = match (dir, command) {
         (Some(d), _) => name::generate_name(d),
         (None, Some(_)) => format!("run-{port}"),
         (None, None) => format!("proxy-{port}"),
     };
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| base.clone());
+    let resolved_bootstrap =
+        crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?;
+    resolved_bootstrap.ensure_installed()?;
+    let bootstrap =
+        crate::backend::prepare_named_tunnel(&state, &resolved_bootstrap, &provisional, port)
+            .await?;
     // The foreground entry records our own pid so `ft kill` signals this
     // single pid, never the group (which includes the operator's shell).
-    let (id, name) = reserve_entry(
+    let (id, name) = match reserve_entry(
         &state,
         kind,
         dir,
@@ -498,20 +623,51 @@ async fn run_foreground_inner(
         std::process::id(),
         true,
         static_flags.clone(),
-    )?;
+        &backend_args,
+        &config,
+        bootstrap.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     let _entry = EntryGuard::new(state.clone(), id);
 
-    let tunnel_log = state.tunnel_log(&name);
-    let log_writer = Arc::new(Mutex::new(
-        crate::fsutil::open_private_append_async(&tunnel_log)
-            .await
-            .with_context(|| format!("opening tunnel log {}", tunnel_log.display()))?,
-    ));
+    if let Some(b) = &bootstrap
+        && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+        return Err(e);
+    }
 
     #[cfg(unix)]
-    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing SIGTERM handler")?;
+    let mut sig_term =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(handler) => handler,
+            Err(e) => {
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return Err(e).context("installing SIGTERM handler");
+            }
+        };
 
     let mut server_handle = dir.map(|dir| {
         let router = static_server::router_with(dir.to_path_buf(), static_flags.clone());
@@ -527,18 +683,50 @@ async fn run_foreground_inner(
     let command_writer = match command {
         Some(_) => {
             let command_log = state.worker_log(&name);
-            Some(Arc::new(Mutex::new(
-                crate::fsutil::open_private_append_async(&command_log)
-                    .await
-                    .with_context(|| format!("opening worker log {}", command_log.display()))?,
-            )))
+            let log_file = match crate::fsutil::open_private_append_async(&command_log).await {
+                Ok(file) => file,
+                Err(e) => {
+                    if let Some(server) = server_handle.as_mut() {
+                        server.abort();
+                    }
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e)
+                        .with_context(|| format!("opening worker log {}", command_log.display()));
+                }
+            };
+            Some(Arc::new(Mutex::new(log_file)))
         }
         None => None,
     };
 
     let (command_pid, mut command_monitor, command_out) = match command {
         Some(cmd) => {
-            let mut child = crate::proc::spawn_command_child(cmd, port)?;
+            let mut child = match crate::proc::spawn_command_child(cmd, port) {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(server) = server_handle.as_mut() {
+                        server.abort();
+                    }
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
+            };
             let pid = child.id();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -578,48 +766,65 @@ async fn run_foreground_inner(
         }
     }
 
-    let mut child = match cloudflared::spawn(port) {
-        Ok(c) => c,
+    let resolved = match crate::backend::resolve_backend(&backend_args, &config, &name, id) {
+        Ok(resolved) => resolved,
         Err(e) => {
             if let Some(server) = server_handle.as_mut() {
                 server.abort();
             }
             crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    let tunnel_pid = child.id();
-
-    let found = Arc::new(AtomicBool::new(false));
-    let mut tasks = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(out).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
-    if let Some(err) = child.stderr.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(err).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
+    let spec = TunnelSpec {
+        service_id: id,
+        name: name.clone(),
+        local_port: port,
+        service_dir: state.service_dir(&name),
+        tunnel_log: state.tunnel_log(&name),
+    };
+    let mut session = match crate::backend::spawn_and_drain(
+        &state,
+        &resolved,
+        &spec,
+        DrainSink::LogAndPrint {
+            name: name.clone(),
+            local_port: port,
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(server) = server_handle.as_mut() {
+                server.abort();
+            }
+            crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -641,7 +846,7 @@ async fn run_foreground_inner(
     };
     #[cfg(not(unix))]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -658,17 +863,13 @@ async fn run_foreground_inner(
         }
     };
 
-    if matches!(exit_reason, ReaderExit::Signal) {
-        cloudflared::shutdown(tunnel_pid, &mut child).await;
-    }
+    session
+        .shutdown(foreground_shutdown_should_signal(&exit_reason))
+        .await;
 
     crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
 
     for task in command_tasks {
-        task.abort();
-    }
-
-    for task in tasks {
         task.abort();
     }
 
@@ -702,6 +903,10 @@ enum ReaderExit {
     Signal,
 }
 
+fn foreground_shutdown_should_signal(exit_reason: &ReaderExit) -> bool {
+    matches!(exit_reason, ReaderExit::Signal | ReaderExit::CommandExited)
+}
+
 async fn drain_to_log<R>(reader: BufReader<R>, log_writer: Arc<tokio::sync::Mutex<tokio::fs::File>>)
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -719,57 +924,9 @@ where
     }
 }
 
-/// Mirror `lines` to stdout AND `tunnel.log`, publishing the first discovered
-/// Quick Tunnel URL onto the registry entry. Shared with the hook flow.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn drain_and_announce<R>(
-    mut lines: tokio::io::Lines<R>,
-    found: Arc<AtomicBool>,
-    name: String,
-    port: u16,
-    state: StateDir,
-    id: u64,
-    tunnel_pid: Option<u32>,
-    log_writer: Arc<tokio::sync::Mutex<tokio::fs::File>>,
-) where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    use tokio::io::AsyncWriteExt;
-    while let Ok(Some(line)) = lines.next_line().await {
-        println!("{line}");
-        {
-            let mut f = log_writer.lock().await;
-            let _ = f.write_all(line.as_bytes()).await;
-            let _ = f.write_all(b"\n").await;
-            let _ = f.flush().await;
-        }
-        if !found.load(Ordering::Acquire)
-            && let Some(url) = cloudflared::extract_url(&line)
-            && !found.swap(true, Ordering::AcqRel)
-        {
-            println!();
-            println!("Started {name}");
-            println!();
-            println!("Local:   http://127.0.0.1:{port}");
-            println!("Public:  {url}");
-            println!();
-            if let Err(e) = Registry::update(&state, |reg| {
-                if let Some(svc) = reg.find_mut(&id.to_string()) {
-                    svc.public_url = Some(url.clone());
-                    if svc.tunnel_pid.is_none() {
-                        svc.tunnel_pid = tunnel_pid;
-                    }
-                }
-            }) {
-                tracing::error!(%e, "failed to record foreground tunnel URL");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{EntryGuard, is_sensitive_dir};
+    use super::{EntryGuard, is_sensitive_dir, state_overlapped};
     use crate::model::{Registry, Service, ServiceKind, StaticFlags};
     use crate::state::StateDir;
     #[cfg(unix)]
@@ -834,6 +991,13 @@ mod tests {
                 created_at: crate::model::now_utc(),
                 state_dir: PathBuf::from("/tmp"),
                 foreground: true,
+                backend: Default::default(),
+                profile: None,
+                hostname: None,
+                subdomain: None,
+                cf_tunnel_id: None,
+                cf_zone_id: None,
+                cf_dns_record_id: None,
             });
         })
         .expect("seed entry");
@@ -879,5 +1043,131 @@ mod tests {
             !entry_present(&state, id),
             "EntryGuard must remove the registry entry even on panic"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_overlap_refuses_dir_under_symlinked_ancestor_of_nonexistent_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir real");
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink ancestor");
+        let root = link.join("freeoxide").join("tunnel");
+        assert!(!root.exists(), "root must not exist yet");
+        let dir = std::fs::canonicalize(&real).expect("canonicalize real");
+        assert!(
+            state_overlapped(&dir, &root),
+            "ancestor of a not-yet-existing root under a symlinked ancestor must overlap"
+        );
+    }
+
+    #[test]
+    fn state_overlap_leaves_unrelated_dir_alone() {
+        let dir_tmp = tempfile::tempdir().expect("tempdir");
+        let root_tmp = tempfile::tempdir().expect("tempdir");
+        let dir = std::fs::canonicalize(dir_tmp.path()).expect("canonicalize dir");
+        let root = root_tmp.path().join("ft-state");
+        assert!(
+            !state_overlapped(&dir, &root),
+            "unrelated dir must not overlap a nonexistent root elsewhere"
+        );
+    }
+
+    #[test]
+    fn state_overlap_covers_existing_subtree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ft-state");
+        let sub = root.join("services");
+        std::fs::create_dir_all(&sub).expect("mkdir existing root subtree");
+        let canonical_root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let canonical_sub = std::fs::canonicalize(&sub).expect("canonicalize sub");
+        assert!(
+            state_overlapped(&canonical_sub, &root),
+            "a dir inside the existing root must overlap"
+        );
+        assert!(
+            state_overlapped(&canonical_root, &root),
+            "the existing root itself must overlap"
+        );
+    }
+
+    #[test]
+    fn last_line_returns_the_last_nonempty_trimmed_line_across_the_read_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let small = tmp.path().join("small.log");
+        std::fs::write(&small, "a\nb\n\n").expect("write small log");
+        assert_eq!(super::last_line(&small).as_deref(), Some("b"));
+        let final_line = format!("last-{}", "y".repeat(8000));
+        let big = tmp.path().join("big.log");
+        std::fs::write(&big, format!("{}\n{}\n", "p".repeat(10000), final_line))
+            .expect("write big log");
+        assert_eq!(super::last_line(&big).as_deref(), Some(final_line.as_str()));
+    }
+
+    #[test]
+    fn last_reason_prefers_tunnel_log_and_is_empty_when_both_logs_are_absent() {
+        let (_tmp, state) = fresh_state();
+        let id = 91;
+        seed_entry(&state, id);
+        let name = format!("svc-{id}");
+        state.ensure_service_dir(&name).expect("ensure service dir");
+        std::fs::write(
+            state.tunnel_log(&name),
+            "tunnel-first\ntunnel-last-marker\n",
+        )
+        .expect("write tunnel log");
+        std::fs::write(
+            state.worker_log(&name),
+            "worker-first\nworker-last-marker\n",
+        )
+        .expect("write worker log");
+        assert_eq!(super::last_reason(&state, &name), ":\n  tunnel-last-marker");
+        assert_eq!(super::last_reason(&state, "svc-absent"), "");
+    }
+
+    #[tokio::test]
+    async fn fail_timeout_removes_the_entry_and_reports_the_url_timeout() {
+        let (_tmp, state) = fresh_state();
+        let id = 61;
+        seed_entry(&state, id);
+        assert!(entry_present(&state, id));
+        let err = super::fail_timeout(&state, id, "svc-61", 4_000_000)
+            .await
+            .expect_err("a timed-out start must fail");
+        assert!(
+            format!("{err:#}").contains("timed out waiting for the tunnel URL"),
+            "the timeout must be named: {err:#}"
+        );
+        assert!(
+            !entry_present(&state, id),
+            "a timed-out start must leave no entry behind"
+        );
+    }
+
+    #[test]
+    fn remove_reservation_removes_the_reserved_entry() {
+        let (_tmp, state) = fresh_state();
+        let id = 62;
+        seed_entry(&state, id);
+        assert!(entry_present(&state, id));
+        super::remove_reservation(&state, id);
+        assert!(
+            !entry_present(&state, id),
+            "a failed spawn must leave no ghost reservation"
+        );
+    }
+
+    #[test]
+    fn foreground_shutdown_signals_on_signal_and_command_exit_only() {
+        assert!(super::foreground_shutdown_should_signal(
+            &super::ReaderExit::Signal
+        ));
+        assert!(super::foreground_shutdown_should_signal(
+            &super::ReaderExit::CommandExited
+        ));
+        assert!(!super::foreground_shutdown_should_signal(
+            &super::ReaderExit::ChildExited
+        ));
     }
 }
