@@ -330,10 +330,14 @@ impl ResolvedBackend {
         match self {
             ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => None,
             ResolvedBackend::Sish(p) => p.hostname.as_ref().map(|h| format!("https://{h}")),
-            ResolvedBackend::Frp(p) => p
-                .hostname
-                .as_ref()
-                .map(|h| format!("{}://{h}", p.scheme.as_deref().unwrap_or("https"))),
+            ResolvedBackend::Frp(p) => p.hostname.as_ref().map(|h| {
+                let scheme = p
+                    .scheme
+                    .as_deref()
+                    .filter(|s| matches!(*s, "http" | "https"))
+                    .unwrap_or("https");
+                format!("{scheme}://{h}")
+            }),
         }
     }
 
@@ -539,6 +543,10 @@ pub fn resolve_backend(
                 .clone()
                 .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
             ensure!(
+                !subdomain.bytes().any(|b| b.is_ascii_uppercase()),
+                "subdomain '{subdomain}' must be lowercase"
+            );
+            ensure!(
                 is_valid_dns_label(&subdomain),
                 "subdomain '{subdomain}' is not a valid DNS label"
             );
@@ -547,6 +555,16 @@ pub fn resolve_backend(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
             );
+            if let Some(candidate) = args.hostname.as_deref() {
+                ensure!(
+                    is_valid_hostname(&candidate.to_ascii_lowercase()),
+                    "hostname '{candidate}' is not a valid hostname"
+                );
+                ensure!(
+                    candidate.eq_ignore_ascii_case(&hostname),
+                    "hostname '{candidate}' does not match sish hostname '{hostname}' for profile '{profile}'; pass --subdomain <label> to choose the subdomain label"
+                );
+            }
             ensure!(
                 config.anchor_allows_hostname(profile, kind, &hostname),
                 "hostname '{hostname}' is not anchored by profile '{profile}'"
@@ -568,34 +586,69 @@ pub fn resolve_backend(
             let ProfileConfig::Frp(p) = lookup_profile(config, profile, kind)? else {
                 bail!("profile '{profile}' is not an frp profile");
             };
-            let subdomain = match p.mode {
+            if let Some(scheme) = p.scheme.as_deref() {
+                ensure!(
+                    matches!(scheme, "http" | "https"),
+                    "frp profile '{profile}' scheme '{scheme}' must be 'http' or 'https'"
+                );
+            }
+            let (subdomain, hostname) = match p.mode {
                 FrpMode::Subdomain => {
                     let label = args
                         .subdomain
                         .clone()
                         .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
                     ensure!(
+                        !label.bytes().any(|b| b.is_ascii_uppercase()),
+                        "subdomain '{label}' must be lowercase"
+                    );
+                    ensure!(
                         is_valid_dns_label(&label),
                         "subdomain '{label}' is not a valid DNS label"
                     );
-                    Some(label)
+                    let subdomain_host = p
+                        .subdomain_host
+                        .as_deref()
+                        .filter(|host| !host.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "frp profile '{profile}' in subdomain mode requires subdomain_host; set subdomain_host in the profile"
+                            )
+                        })?;
+                    let constructed = format!("{label}.{subdomain_host}");
+                    ensure!(
+                        is_valid_hostname(&constructed),
+                        "hostname '{constructed}' is not a valid hostname"
+                    );
+                    for candidate in [args.hostname.as_deref(), p.hostname.as_deref()] {
+                        let Some(candidate) = candidate else {
+                            continue;
+                        };
+                        ensure!(
+                            is_valid_hostname(&candidate.to_ascii_lowercase()),
+                            "hostname '{candidate}' is not a valid hostname"
+                        );
+                        ensure!(
+                            candidate.eq_ignore_ascii_case(&constructed),
+                            "hostname '{candidate}' does not match frp subdomain hostname '{constructed}' for profile '{profile}'; pass --subdomain <label> to choose the subdomain label"
+                        );
+                    }
+                    (Some(label), constructed)
                 }
-                FrpMode::CustomDomains => args.subdomain.clone(),
+                FrpMode::CustomDomains => {
+                    if let Some(label) = args.subdomain.as_deref() {
+                        bail!(
+                            "--subdomain '{label}' does not apply to frp profile '{profile}' in custom-domains mode; remove --subdomain and set hostname instead"
+                        );
+                    }
+                    let hostname = args.hostname.clone().or_else(|| p.hostname.clone()).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "frp profile '{profile}' cannot derive a public hostname; set hostname/subdomain_host or pass --hostname"
+                        )
+                    })?;
+                    (None, hostname)
+                }
             };
-            let constructed = match (&p.mode, &subdomain, &p.subdomain_host) {
-                (FrpMode::Subdomain, Some(label), Some(host)) => Some(format!("{label}.{host}")),
-                _ => None,
-            };
-            let hostname = args
-                .hostname
-                .clone()
-                .or(constructed)
-                .or_else(|| p.hostname.clone())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "frp profile '{profile}' cannot derive a public hostname; set hostname/subdomain_host or pass --hostname"
-                    )
-                })?;
             ensure!(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
@@ -906,6 +959,11 @@ pub fn is_allowed_public_url(svc: &Service, config: &Config) -> Result<()> {
     } else {
         "https".to_string()
     };
+    ensure!(
+        matches!(scheme.as_str(), "http" | "https"),
+        "service '{}' has a malformed public URL (unsupported scheme '{scheme}')",
+        svc.name
+    );
     ensure!(
         url == format!("{scheme}://{hostname}"),
         "service '{}' has a malformed public URL (expected {scheme}://{hostname})",
@@ -1228,5 +1286,362 @@ mod tests {
         let err = resolve_backend(&args, &cfg, "svc", 1)
             .expect_err("unanchored frp hostname must fail at resolution");
         assert!(err.to_string().contains("not anchored"), "{err}");
+    }
+
+    fn frp_subdomain_config() -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "frd-sub".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps.example.com".to_string()),
+                hostname: None,
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-sub-no-host".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: vec!["app.example.com".to_string()],
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-sub-profile-host".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::Subdomain,
+                subdomain_host: Some("apps.example.com".to_string()),
+                hostname: Some("api.apps.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "frd-scheme-js".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: Some("javascript".to_string()),
+            }),
+        );
+        profiles.insert(
+            "frd-scheme-http".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: Some("http".to_string()),
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_mismatched_hostname_override() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("api.apps.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a mismatched subdomain hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("api.apps.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("an unrelated subdomain hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("other.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_accepts_a_hostname_matching_the_constructed_hostname() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("site-1.apps.example.com".to_string()),
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "site", 1).expect("matching hostname");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+        assert_eq!(resolved.subdomain(), Some("site-1"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://site-1.apps.example.com")
+        );
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: Some("SITE-1.APPS.EXAMPLE.COM".to_string()),
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "site", 1).expect("case-insensitive match");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_rejects_a_mismatched_profile_hostname() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-profile-host".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("a mismatched profile hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("api.apps.example.com"), "{err}");
+        assert!(message.contains("site-1.apps.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_subdomain_requires_subdomain_host() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub-no-host".to_string()),
+            hostname: None,
+            subdomain: Some("site-1".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "site", 1)
+            .expect_err("subdomain mode without subdomain_host must fail at resolution");
+        assert!(err.to_string().contains("subdomain_host"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_custom_domains_rejects_subdomain() {
+        let cfg = frp_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd".to_string()),
+            hostname: None,
+            subdomain: Some("x".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("--subdomain must fail in custom-domains mode");
+        let message = err.to_string();
+        assert!(message.contains("--subdomain"), "{err}");
+        assert!(message.contains("custom-domains"), "{err}");
+        assert!(message.contains("'x'"), "{err}");
+    }
+
+    #[test]
+    fn resolve_sish_rejects_a_mismatched_hostname_argument() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            subdomain: Some("api".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("a mismatched sish hostname must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("other.example.com"), "{err}");
+        assert!(message.contains("api.t.example.com"), "{err}");
+        assert!(message.contains("--subdomain"), "{err}");
+    }
+
+    #[test]
+    fn resolve_sish_accepts_a_hostname_matching_the_constructed_hostname() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: Some("api.t.example.com".to_string()),
+            subdomain: Some("api".to_string()),
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("matching sish hostname");
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+        assert_eq!(resolved.subdomain(), Some("api"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://api.t.example.com")
+        );
+    }
+
+    #[test]
+    fn resolve_subdomain_rejects_uppercase_labels() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: None,
+            subdomain: Some("API".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("an uppercase sish label must fail at resolution");
+        assert!(err.to_string().contains("lowercase"), "{err}");
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-sub".to_string()),
+            hostname: None,
+            subdomain: Some("API".to_string()),
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("an uppercase frp label must fail at resolution");
+        assert!(err.to_string().contains("lowercase"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_rejects_an_unsupported_scheme() {
+        let cfg = frp_subdomain_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-scheme-js".to_string()),
+            hostname: None,
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("a javascript frp scheme must fail at resolution");
+        let message = err.to_string();
+        assert!(message.contains("javascript"), "{err}");
+        assert!(message.contains("http"), "{err}");
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd-scheme-http".to_string()),
+            hostname: None,
+            subdomain: None,
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("http scheme resolves");
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("http://app.example.com")
+        );
+    }
+
+    #[test]
+    fn frp_public_url_never_emits_an_unsupported_scheme() {
+        let mut profile = ResolvedFrp {
+            profile: "frd-scheme-js".to_string(),
+            server_addr: "frp.example.com".to_string(),
+            server_port: 7000,
+            mode: FrpMode::CustomDomains,
+            subdomain_host: None,
+            hostname: Some("app.example.com".to_string()),
+            allowed_hostnames: Vec::new(),
+            token_env: None,
+            tls_enable: None,
+            scheme: Some("javascript".to_string()),
+            subdomain: None,
+        };
+        let resolved = ResolvedBackend::Frp(profile.clone());
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://app.example.com")
+        );
+        profile.scheme = Some("http".to_string());
+        let resolved = ResolvedBackend::Frp(profile);
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("http://app.example.com")
+        );
+    }
+
+    #[test]
+    fn is_allowed_public_url_rejects_an_unsupported_frp_scheme_even_when_the_url_matches() {
+        let cfg = frp_subdomain_config();
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-scheme-js"),
+            Some("app.example.com"),
+            Some("javascript://app.example.com"),
+        );
+        let err = is_allowed_public_url(&svc, &cfg)
+            .expect_err("a javascript scheme must never be an allowed public URL");
+        assert!(err.to_string().contains("javascript"), "{err}");
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-scheme-http"),
+            Some("app.example.com"),
+            Some("http://app.example.com"),
+        );
+        assert!(is_allowed_public_url(&svc, &cfg).is_ok());
+    }
+
+    #[test]
+    fn resolve_from_service_round_trips_recorded_services() {
+        let cfg = frp_subdomain_config();
+        let mut svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd-sub"),
+            Some("site-1.apps.example.com"),
+            Some("https://site-1.apps.example.com"),
+        );
+        svc.subdomain = Some("site-1".to_string());
+        let resolved = resolve_from_service(&svc, &cfg).expect("recorded frp subdomain service");
+        assert_eq!(resolved.hostname(), Some("site-1.apps.example.com"));
+        assert_eq!(resolved.subdomain(), Some("site-1"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://site-1.apps.example.com")
+        );
+        let cfg = frp_config();
+        let svc = service(
+            TunnelBackendKind::Frp,
+            Some("frd"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        let resolved =
+            resolve_from_service(&svc, &cfg).expect("recorded frp custom-domains service");
+        assert_eq!(resolved.hostname(), Some("app.example.com"));
+        assert_eq!(resolved.subdomain(), None);
+        let cfg = named_config();
+        let mut svc = service(
+            TunnelBackendKind::Sish,
+            Some("home"),
+            Some("api.t.example.com"),
+            Some("https://api.t.example.com"),
+        );
+        svc.subdomain = Some("api".to_string());
+        let resolved = resolve_from_service(&svc, &cfg).expect("recorded sish service");
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+        assert_eq!(resolved.subdomain(), Some("api"));
     }
 }

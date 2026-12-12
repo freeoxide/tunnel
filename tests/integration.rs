@@ -4689,6 +4689,60 @@ exec sleep 300
 }
 
 #[test]
+fn frp_subdomain_mismatched_hostname_fails_before_registry_write() {
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "frp subdomain mismatch marker\n").unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[profiles.frd]\nkind = \"frp\"\nserver_addr = \"frp.example.com\"\nserver_port = 7000\nmode = \"subdomain\"\nsubdomain_host = \"apps.example.com\"\n",
+    )
+    .unwrap();
+    let config_arg = config_path.to_string_lossy().into_owned();
+    let site_arg = site.to_string_lossy().into_owned();
+    let (ok_start, out_start) = run_ft_with_env(
+        dir.path(),
+        &[
+            &site_arg,
+            "--name",
+            "bad-sub",
+            "--backend",
+            "frp",
+            "--profile",
+            "frd",
+            "--hostname",
+            "other.example.com",
+        ],
+        &[("FT_CONFIG", &config_arg)],
+    );
+    assert!(
+        !ok_start,
+        "a mismatched subdomain hostname must fail: {out_start}"
+    );
+    assert!(
+        out_start.contains("--subdomain"),
+        "failure must name --subdomain: {out_start}"
+    );
+    assert!(
+        out_start.contains("other.example.com"),
+        "failure must name the requested hostname: {out_start}"
+    );
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    assert!(
+        !registry_after.contains("bad-sub"),
+        "no registry entry may be written: {registry_after}"
+    );
+    let (ok_ls, out_ls) = run_ft(dir.path(), &["ls"]);
+    assert!(ok_ls, "`ft ls` must stay usable: {out_ls}");
+    assert!(
+        out_ls.contains("(no services)"),
+        "empty registry must list cleanly: {out_ls}"
+    );
+}
+
+#[test]
 fn frp_background_publishes_on_proxy_start_and_kill_removes_the_config() {
     let dir = TempDir::new().unwrap();
     let site = dir.path().join("site");
