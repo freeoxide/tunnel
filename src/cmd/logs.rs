@@ -138,3 +138,31 @@ fn flush_text(bytes: &[u8]) {
         println!("{line}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::open_at_end;
+
+    #[tokio::test]
+    async fn open_at_end_skips_an_absent_log_and_refuses_an_unopenable_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let absent = tmp.path().join("missing").join("tunnel.log");
+        assert!(
+            open_at_end(&absent)
+                .await
+                .expect("an absent log is skipped")
+                .is_none(),
+            "an absent log must be skipped while following"
+        );
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write the blocker file");
+        let under_file = blocker.join("tunnel.log");
+        let err = open_at_end(&under_file)
+            .await
+            .expect_err("a log path under a regular file must be refused");
+        assert!(
+            format!("{err:#}").contains("opening log"),
+            "the refusal must name the opening failure: {err:#}"
+        );
+    }
+}

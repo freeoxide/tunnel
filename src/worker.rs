@@ -956,6 +956,48 @@ mod tests {
             "the drop origin must stop accepting after the drain"
         );
     }
+
+    #[tokio::test]
+    async fn fail_cleanup_removes_the_entry_and_stops_the_origin() {
+        let tmp = tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().to_path_buf());
+        state.ensure().expect("ensure state dir");
+        Registry::update(&state, |reg| {
+            reg.services.push(seed_service(77, "svc"));
+        })
+        .expect("seed");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind ephemeral loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, mut server_handle) = serve_origin(
+            crate::server::static_server::router_with(
+                tmp.path().to_path_buf(),
+                crate::model::StaticFlags::default(),
+            ),
+            listener,
+        );
+        let accepting_before_cleanup = tokio::net::TcpStream::connect(addr).await.is_ok();
+        fail_cleanup(
+            &state,
+            77,
+            None,
+            Some((ServiceKind::Static, shutdown_tx, &mut server_handle)),
+        )
+        .await;
+        assert!(accepting_before_cleanup);
+        assert!(
+            Registry::load(&state)
+                .expect("load after cleanup")
+                .find("77")
+                .is_none(),
+            "fail_cleanup must remove the registry entry"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "fail_cleanup must stop the origin so its port refuses connections"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -998,8 +1040,9 @@ mod drop_token_and_teardown_tests {
         let tunnel_pid = child.id().expect("stand-in pid");
         let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut ready = String::new();
-        out.read_line(&mut ready)
+        tokio::time::timeout(std::time::Duration::from_secs(5), out.read_line(&mut ready))
             .await
+            .expect("the readiness line must arrive within five seconds")
             .expect("read the readiness line");
         assert_eq!(
             ready.trim(),

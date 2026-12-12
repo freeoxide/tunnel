@@ -774,4 +774,27 @@ mod tests {
             "the backup's service must be served at the bound"
         );
     }
+
+    #[test]
+    fn load_accepts_a_valid_registry_of_about_two_mebibytes() {
+        use crate::state::StateDir;
+        let target = 2 * 1024 * 1024;
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![dummy_service(1, "x")],
+        };
+        let base = serde_json::to_vec(&reg).expect("serialize base");
+        let name = "p".repeat(1 + (target - base.len()));
+        reg.services[0].name = name.clone();
+        let blob = serde_json::to_vec(&reg).expect("serialize padded registry");
+        assert!(blob.len() > 1024 * 1024 && blob.len() < 16 * 1024 * 1024);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().join("ft-state"));
+        state.ensure().expect("ensure");
+        std::fs::write(state.registry_path(), &blob).expect("write live registry");
+        let loaded = Registry::load(&state).expect("a valid two-mebibyte registry must load");
+        assert!(loaded.name_exists(&name));
+        assert_eq!(loaded.services.len(), 1);
+        assert_eq!(loaded.services[0].name, name);
+    }
 }

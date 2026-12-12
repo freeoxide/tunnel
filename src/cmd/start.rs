@@ -940,4 +940,70 @@ mod tests {
             "the existing root itself must overlap"
         );
     }
+
+    #[test]
+    fn last_line_returns_the_last_nonempty_trimmed_line_across_the_read_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let small = tmp.path().join("small.log");
+        std::fs::write(&small, "a\nb\n\n").expect("write small log");
+        assert_eq!(super::last_line(&small).as_deref(), Some("b"));
+        let final_line = format!("last-{}", "y".repeat(8000));
+        let big = tmp.path().join("big.log");
+        std::fs::write(&big, format!("{}\n{}\n", "p".repeat(10000), final_line))
+            .expect("write big log");
+        assert_eq!(super::last_line(&big).as_deref(), Some(final_line.as_str()));
+    }
+
+    #[test]
+    fn last_reason_prefers_tunnel_log_and_is_empty_when_both_logs_are_absent() {
+        let (_tmp, state) = fresh_state();
+        let id = 91;
+        seed_entry(&state, id);
+        let name = format!("svc-{id}");
+        state.ensure_service_dir(&name).expect("ensure service dir");
+        std::fs::write(
+            state.tunnel_log(&name),
+            "tunnel-first\ntunnel-last-marker\n",
+        )
+        .expect("write tunnel log");
+        std::fs::write(
+            state.worker_log(&name),
+            "worker-first\nworker-last-marker\n",
+        )
+        .expect("write worker log");
+        assert_eq!(super::last_reason(&state, &name), ":\n  tunnel-last-marker");
+        assert_eq!(super::last_reason(&state, "svc-absent"), "");
+    }
+
+    #[tokio::test]
+    async fn fail_timeout_removes_the_entry_and_reports_the_url_timeout() {
+        let (_tmp, state) = fresh_state();
+        let id = 61;
+        seed_entry(&state, id);
+        assert!(entry_present(&state, id));
+        let err = super::fail_timeout(&state, id, "svc-61", 4_000_000)
+            .await
+            .expect_err("a timed-out start must fail");
+        assert!(
+            format!("{err:#}").contains("timed out waiting for the tunnel URL"),
+            "the timeout must be named: {err:#}"
+        );
+        assert!(
+            !entry_present(&state, id),
+            "a timed-out start must leave no entry behind"
+        );
+    }
+
+    #[test]
+    fn remove_reservation_removes_the_reserved_entry() {
+        let (_tmp, state) = fresh_state();
+        let id = 62;
+        seed_entry(&state, id);
+        assert!(entry_present(&state, id));
+        super::remove_reservation(&state, id);
+        assert!(
+            !entry_present(&state, id),
+            "a failed spawn must leave no ghost reservation"
+        );
+    }
 }

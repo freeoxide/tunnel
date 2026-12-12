@@ -834,10 +834,20 @@ mod tests {
                 .stdout
                 .take()
                 .expect("the decoy stdout must be piped");
-            let mut line = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut line)
-                .expect("the decoy must print its member pid");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("the decoy must print its member pid");
+                    line
+                }),
+            )
+            .await
+            .expect("the decoy must print its member pid within five seconds")
+            .expect("the blocking member-pid read must complete");
             line.trim().parse().expect("the member pid must be numeric")
         };
         assert!(
@@ -876,10 +886,20 @@ mod tests {
                 .stdout
                 .take()
                 .expect("the stubborn decoy stdout must be piped");
-            let mut line = String::new();
-            std::io::BufReader::new(stdout)
-                .read_line(&mut line)
-                .expect("the stubborn decoy must announce its trap");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("the stubborn decoy must announce its trap");
+                    line
+                }),
+            )
+            .await
+            .expect("the stubborn decoy must announce its trap within five seconds")
+            .expect("the blocking readiness read must complete");
             assert_eq!(line.trim(), "ready");
         }
         let escalated = std::time::Instant::now();

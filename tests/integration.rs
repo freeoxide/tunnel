@@ -2581,3 +2581,1265 @@ fn kill_and_sanitize_tear_down_a_live_run_worker_group() {
         "sanitize must remove the zombie entry, registry: {after_sanitize}"
     );
 }
+struct GuardedChild {
+    child: std::process::Child,
+    tunnel_pid: Option<u32>,
+    command_pid: Option<u32>,
+}
+
+impl GuardedChild {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for GuardedChild {
+    fn drop(&mut self) {
+        for pid in [self.tunnel_pid, self.command_pid].into_iter().flatten() {
+            if pid > 0 {
+                let _ = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("kill -9 {pid}"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_guarded_ft(
+    args: &[String],
+    xdg_root: &std::path::Path,
+    path_env: &str,
+) -> (
+    GuardedChild,
+    Arc<Mutex<String>>,
+    Vec<std::thread::JoinHandle<()>>,
+) {
+    let mut child = Command::new(ft_bin())
+        .args(args)
+        .env("XDG_STATE_HOME", xdg_root)
+        .env("RUST_LOG", "")
+        .env("PATH", path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning guarded ft child");
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let guarded = GuardedChild {
+        child,
+        tunnel_pid: None,
+        command_pid: None,
+    };
+    let mut readers = Vec::new();
+    if let Some(stdout) = stdout {
+        let seen_clone = Arc::clone(&seen);
+        readers.push(std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        let mut captured = seen_clone.lock().unwrap();
+                        captured.push_str(&line);
+                        captured.push('\n');
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = stderr {
+        let seen_clone = Arc::clone(&seen);
+        readers.push(std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines() {
+                match line {
+                    Ok(line) => {
+                        let mut captured = seen_clone.lock().unwrap();
+                        captured.push_str(&line);
+                        captured.push('\n');
+                    }
+                    Err(_) => break,
+                }
+            }
+        }));
+    }
+    (guarded, seen, readers)
+}
+
+fn wait_for_captured_output(seen: &Arc<Mutex<String>>, needles: &[&str]) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let captured = seen.lock().unwrap().clone();
+        if needles.iter().all(|needle| captured.contains(needle)) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let captured = seen.lock().unwrap().clone();
+    needles.iter().all(|needle| captured.contains(needle))
+}
+
+fn captured_child_exit(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.try_wait().unwrap_or_default()
+}
+
+fn signal_single_pid(pid: u32, signal: &str) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -{signal} {pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn registry_service_slice<'a>(body: &'a str, name: &str) -> &'a str {
+    match body.find(&format!("\"{name}\"")) {
+        Some(at) => &body[at..],
+        None => "",
+    }
+}
+
+fn service_pid_field(body: &str, name: &str, field: &str) -> u32 {
+    json_u64_field(registry_service_slice(body, name), field)
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0)
+}
+
+fn service_str_field(body: &str, name: &str, field: &str) -> Option<String> {
+    json_str_field(registry_service_slice(body, name), field)
+}
+
+fn wait_for_file_contains(path: &std::path::Path, needle: &str, timeout_secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while std::time::Instant::now() < deadline {
+        if fs::read_to_string(path)
+            .map(|body| body.contains(needle))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fs::read_to_string(path)
+        .map(|body| body.contains(needle))
+        .unwrap_or(false)
+}
+
+fn raw_http_exchange(port: u16, request: &str) -> String {
+    let mut stream = match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+        Ok(stream) => stream,
+        Err(_) => return String::new(),
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    if stream.write_all(request.as_bytes()).is_err() {
+        return String::new();
+    }
+    use std::io::Read;
+    let mut response = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                response.push_str(&String::from_utf8_lossy(&buf[..count]));
+                if response.contains("\r\n\r\n") && response.len() > 4096 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    response
+}
+
+fn tunnel_pid_for_port(port: u16) -> Option<u32> {
+    let output = Command::new("ps")
+        .args(["-ax", "-o", "pid=,command="])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let needle = format!("http://127.0.0.1:{port}");
+    for line in text.lines() {
+        if line.contains("cloudflared") && line.contains(&needle) {
+            for token in line.split_whitespace() {
+                if let Ok(pid) = token.parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_tunnel_pid_for_port(port: u16) -> Option<u32> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(pid) = tunnel_pid_for_port(port) {
+            return Some(pid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    tunnel_pid_for_port(port)
+}
+
+#[test]
+fn foreground_static_announces_registers_serves_and_sigterm_removes_everything() {
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "foreground static marker\n").unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let args = vec![
+        site.to_string_lossy().into_owned(),
+        "--foreground".to_string(),
+        "--name".to_string(),
+        "fg-site".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let child_pid = guarded.pid();
+    let announced = wait_for_captured_output(
+        &seen,
+        &[
+            "Started fg-site",
+            "Public:  https://fake-e2e-words.trycloudflare.com",
+        ],
+    );
+    let registry_at_announce = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let recorded_worker_pid = service_pid_field(&registry_at_announce, "fg-site", "worker_pid");
+    let recorded_public_url = service_str_field(&registry_at_announce, "fg-site", "public_url");
+    let tunnel_pid = service_pid_field(&registry_at_announce, "fg-site", "tunnel_pid");
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    let origin_accepts = wait_for_port_accept(port);
+    let signaled = signal_single_pid(child_pid, "TERM");
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let stdout_final = seen.lock().unwrap().clone();
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let tunnel_dead = tunnel_pid > 0 && wait_for_process_death(tunnel_pid);
+    let port_refused = wait_for_port_refusal(port);
+    assert!(
+        announced,
+        "foreground static must announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        stdout_final.contains("Started fg-site")
+            && stdout_final.contains("Public:  https://fake-e2e-words.trycloudflare.com"),
+        "foreground static stdout must carry the announcement: {stdout_final}"
+    );
+    assert!(
+        registry_at_announce.contains("\"foreground\":true")
+            && registry_at_announce.contains("\"kind\":\"static\""),
+        "foreground static must register as foreground static: {registry_at_announce}"
+    );
+    assert_eq!(recorded_worker_pid, child_pid);
+    assert_eq!(
+        recorded_public_url.as_deref(),
+        Some("https://fake-e2e-words.trycloudflare.com")
+    );
+    assert!(
+        tunnel_pid > 0,
+        "foreground static must record a tunnel pid: {registry_at_announce}"
+    );
+    assert!(
+        origin_accepts,
+        "foreground static origin must accept connections"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the foreground child"
+    );
+    assert!(
+        exit_status.is_some_and(|status| status.success()),
+        "SIGTERM must take the foreground static down cleanly: {exit_status:?}"
+    );
+    assert!(
+        !registry_after.contains("fg-site"),
+        "the foreground entry must be removed on exit: {registry_after}"
+    );
+    assert!(
+        tunnel_dead,
+        "the foreground tunnel pid {tunnel_pid} must be dead"
+    );
+    assert!(
+        port_refused,
+        "the foreground static port must refuse after exit"
+    );
+}
+
+#[test]
+fn drop_background_publishes_token_and_kill_cleans_worker_and_port() {
+    let dir = TempDir::new().unwrap();
+    let bucket = dir.path().join("bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let port_arg = port.to_string();
+    let bucket_arg = bucket.to_string_lossy().into_owned();
+    let (ok_start, out_start) = run_ft_with_env(
+        dir.path(),
+        &[
+            "drop",
+            &bucket_arg,
+            "--name",
+            "drop-e2e",
+            "--port",
+            &port_arg,
+            "--token",
+            "e2e-drop-token",
+        ],
+        &[("PATH", &path_env)],
+    );
+    let registry_at_start = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = service_pid_field(&registry_at_start, "drop-e2e", "worker_pid");
+    let worker_live_at_start = worker_pid > 1 && process_alive_zombie_aware(worker_pid);
+    let recorded_public_url = service_str_field(&registry_at_start, "drop-e2e", "public_url");
+    let token_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/drop-e2e/drop-token");
+    let stored_token = fs::read_to_string(&token_path)
+        .map(|body| body.trim().to_string())
+        .unwrap_or_default();
+    let service_dir = dir.path().join("freeoxide/tunnel/services/drop-e2e");
+    let server_log_exists_at_start = service_dir.join("server.log").exists();
+    let origin_accepts = wait_for_port_accept(port);
+    let (ok_kill, out_kill) = run_ft(dir.path(), &["kill", "drop-e2e"]);
+    let registry_after_kill = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_dead_after_kill = worker_pid > 0 && wait_for_process_death(worker_pid);
+    let port_refused_after_kill = wait_for_port_refusal(port);
+    assert!(ok_start, "background drop must start: {out_start}");
+    assert!(
+        out_start.contains("Started drop-e2e")
+            && out_start.contains("Public:  https://fake-e2e-words.trycloudflare.com")
+            && out_start.contains("Token:   e2e-drop-token"),
+        "background drop must print Started, Public, and Token: {out_start}"
+    );
+    assert!(
+        registry_at_start.contains("\"kind\":\"drop\""),
+        "background drop must register kind drop: {registry_at_start}"
+    );
+    assert_eq!(
+        recorded_public_url.as_deref(),
+        Some("https://fake-e2e-words.trycloudflare.com")
+    );
+    assert!(
+        worker_pid > 1,
+        "background drop must record a real worker pid: {registry_at_start}"
+    );
+    assert!(
+        worker_live_at_start,
+        "the drop worker pid {worker_pid} must be live at start"
+    );
+    assert_eq!(stored_token, "e2e-drop-token");
+    assert!(
+        !server_log_exists_at_start,
+        "a live drop worker must not create server.log"
+    );
+    assert!(origin_accepts, "the drop origin must accept connections");
+    assert!(ok_kill, "ft kill must clean up the drop worker: {out_kill}");
+    assert!(
+        !registry_after_kill.contains("drop-e2e"),
+        "ft kill must remove the drop entry: {registry_after_kill}"
+    );
+    assert!(
+        worker_dead_after_kill,
+        "the drop worker pid {worker_pid} must be dead after kill"
+    );
+    assert!(
+        port_refused_after_kill,
+        "the drop port must refuse after kill"
+    );
+}
+
+#[test]
+fn hook_background_records_marker_and_kill_cleans_worker_and_port() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let port_arg = port.to_string();
+    let (ok_start, out_start) = run_ft_with_env(
+        dir.path(),
+        &["hook", "--name", "hook-e2e", "--port", &port_arg],
+        &[("PATH", &path_env)],
+    );
+    let registry_at_start = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = service_pid_field(&registry_at_start, "hook-e2e", "worker_pid");
+    let worker_live_at_start = worker_pid > 1 && process_alive_zombie_aware(worker_pid);
+    let service_dir = dir.path().join("freeoxide/tunnel/services/hook-e2e");
+    let server_log_exists_at_start = service_dir.join("server.log").exists();
+    let body = "hook-body-marker";
+    let post_request = format!(
+        "POST /marker HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let post_response = raw_http_exchange(port, &post_request);
+    let requests_contains_marker =
+        wait_for_file_contains(&service_dir.join("requests.json"), body, 5);
+    let inspect_request =
+        "GET /__inspect.json HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n";
+    let inspect_response = raw_http_exchange(port, inspect_request);
+    let inspect_contains_marker = inspect_response.contains(body);
+    let (ok_kill, out_kill) = run_ft(dir.path(), &["kill", "hook-e2e"]);
+    let registry_after_kill = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_dead_after_kill = worker_pid > 0 && wait_for_process_death(worker_pid);
+    let port_refused_after_kill = wait_for_port_refusal(port);
+    assert!(ok_start, "background hook must start: {out_start}");
+    assert!(
+        out_start.contains("Started hook-e2e")
+            && out_start.contains("Public:  https://fake-e2e-words.trycloudflare.com"),
+        "background hook must print Started and Public: {out_start}"
+    );
+    assert!(
+        registry_at_start.contains("\"kind\":\"hook\""),
+        "background hook must register kind hook: {registry_at_start}"
+    );
+    assert!(
+        worker_pid > 1,
+        "background hook must record a real worker pid: {registry_at_start}"
+    );
+    assert!(
+        worker_live_at_start,
+        "the hook worker pid {worker_pid} must be live at start"
+    );
+    assert!(
+        post_response.contains("200") && post_response.contains("recorded"),
+        "the hook POST must answer 200 recorded: {post_response}"
+    );
+    assert!(
+        requests_contains_marker,
+        "requests.json must contain the hook marker"
+    );
+    assert!(
+        inspect_contains_marker,
+        "inspect JSON must contain the hook marker: {inspect_response}"
+    );
+    assert!(
+        !server_log_exists_at_start,
+        "a live hook worker must not create server.log"
+    );
+    assert!(ok_kill, "ft kill must clean up the hook worker: {out_kill}");
+    assert!(
+        !registry_after_kill.contains("hook-e2e"),
+        "ft kill must remove the hook entry: {registry_after_kill}"
+    );
+    assert!(
+        worker_dead_after_kill,
+        "the hook worker pid {worker_pid} must be dead after kill"
+    );
+    assert!(
+        port_refused_after_kill,
+        "the hook port must refuse after kill"
+    );
+}
+
+#[test]
+fn proxy_background_leaves_upstream_owned_and_static_worker_writes_server_log() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let upstream =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral upstream listener");
+    let proxy_port = upstream.local_addr().expect("local addr").port();
+    let proxy_port_arg = proxy_port.to_string();
+    let (ok_proxy_start, out_proxy_start) = run_ft_with_env(
+        dir.path(),
+        &["proxy", &proxy_port_arg, "--name", "proxy-e2e"],
+        &[("PATH", &path_env)],
+    );
+    let registry_proxy = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let proxy_worker_pid = service_pid_field(&registry_proxy, "proxy-e2e", "worker_pid");
+    let proxy_tunnel_pid = service_pid_field(&registry_proxy, "proxy-e2e", "tunnel_pid");
+    let proxy_worker_live = proxy_worker_pid > 1 && process_alive_zombie_aware(proxy_worker_pid);
+    let proxy_service_dir = dir.path().join("freeoxide/tunnel/services/proxy-e2e");
+    let proxy_worker_log_exists = proxy_service_dir.join("worker.log").exists();
+    let proxy_server_log_exists = proxy_service_dir.join("server.log").exists();
+    let (ok_proxy_kill, out_proxy_kill) = run_ft(dir.path(), &["kill", "proxy-e2e"]);
+    let registry_after_proxy_kill =
+        fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let proxy_worker_dead = proxy_worker_pid > 0 && wait_for_process_death(proxy_worker_pid);
+    let upstream_accepts_after_kill = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy_port)).is_ok();
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "static server log control\n").unwrap();
+    let static_port = dead_loopback_port();
+    let static_port_arg = static_port.to_string();
+    let site_arg = site.to_string_lossy().into_owned();
+    let (ok_static_start, out_static_start) = run_ft_with_env(
+        dir.path(),
+        &[
+            &site_arg,
+            "--name",
+            "static-log-control",
+            "--port",
+            &static_port_arg,
+        ],
+        &[("PATH", &path_env)],
+    );
+    let registry_static = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let static_worker_pid = service_pid_field(&registry_static, "static-log-control", "worker_pid");
+    let static_worker_live = static_worker_pid > 1 && process_alive_zombie_aware(static_worker_pid);
+    let static_service_dir = dir
+        .path()
+        .join("freeoxide/tunnel/services/static-log-control");
+    let static_server_log_exists = static_service_dir.join("server.log").exists();
+    let static_origin_accepts = wait_for_port_accept(static_port);
+    let (ok_static_kill, out_static_kill) = run_ft(dir.path(), &["kill", "static-log-control"]);
+    let registry_after_static_kill =
+        fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let static_worker_dead = static_worker_pid > 0 && wait_for_process_death(static_worker_pid);
+    let static_port_refused = wait_for_port_refusal(static_port);
+    assert!(
+        ok_proxy_start,
+        "background proxy must start: {out_proxy_start}"
+    );
+    assert!(
+        out_proxy_start.contains("Started proxy-e2e")
+            && out_proxy_start.contains("Public:  https://fake-e2e-words.trycloudflare.com"),
+        "background proxy must print Started and Public: {out_proxy_start}"
+    );
+    assert!(
+        registry_proxy.contains("\"kind\":\"proxy\""),
+        "background proxy must register kind proxy: {registry_proxy}"
+    );
+    assert!(
+        proxy_worker_pid > 1,
+        "background proxy must record a real worker pid: {registry_proxy}"
+    );
+    assert!(
+        proxy_worker_live,
+        "the proxy worker pid {proxy_worker_pid} must be live at start"
+    );
+    assert!(
+        proxy_tunnel_pid > 0,
+        "background proxy must record a tunnel pid: {registry_proxy}"
+    );
+    assert!(
+        proxy_worker_log_exists,
+        "a live proxy worker must create worker.log"
+    );
+    assert!(
+        !proxy_server_log_exists,
+        "a live proxy worker must not create server.log"
+    );
+    assert!(
+        ok_proxy_kill,
+        "ft kill must clean up the proxy worker: {out_proxy_kill}"
+    );
+    assert!(
+        !registry_after_proxy_kill.contains("proxy-e2e"),
+        "ft kill must remove the proxy entry: {registry_after_proxy_kill}"
+    );
+    assert!(
+        proxy_worker_dead,
+        "the proxy worker pid {proxy_worker_pid} must be dead after kill"
+    );
+    assert!(
+        upstream_accepts_after_kill,
+        "the operator upstream listener must still accept after the proxy worker is killed"
+    );
+    assert!(
+        ok_static_start,
+        "the static control start must succeed: {out_static_start}"
+    );
+    assert!(
+        out_static_start.contains("Started static-log-control"),
+        "the static control must announce its start: {out_static_start}"
+    );
+    assert!(
+        static_worker_live,
+        "the static control worker pid {static_worker_pid} must be live at start"
+    );
+    assert!(
+        static_server_log_exists,
+        "a live static worker must create server.log as the positive control"
+    );
+    assert!(
+        static_origin_accepts,
+        "the static control origin must accept connections"
+    );
+    assert!(
+        ok_static_kill,
+        "ft kill must clean up the static control: {out_static_kill}"
+    );
+    assert!(
+        !registry_after_static_kill.contains("static-log-control"),
+        "ft kill must remove the static control entry: {registry_after_static_kill}"
+    );
+    assert!(
+        static_worker_dead,
+        "the static control worker pid {static_worker_pid} must be dead after kill"
+    );
+    assert!(
+        static_port_refused,
+        "the static control port must refuse after kill"
+    );
+}
+#[test]
+fn run_worker_death_after_reserve_fails_parent_and_tears_down_command() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, DELAYED_PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let args = vec![
+        "run".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--name".to_string(),
+        "run-death".to_string(),
+        "--".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "echo run-cmd-marker; exec sleep 30".to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let reserved = wait_for_recorded_worker_pid(dir.path(), "run-death");
+    let origin_listener = if reserved {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()
+    } else {
+        None
+    };
+    let origin_bound = origin_listener.is_some();
+    let worker_log_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/run-death/worker.log");
+    let marker_in_worker_log = wait_for_file_contains(&worker_log_path, "run-cmd-marker", 10);
+    let registry_at_kill = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = service_pid_field(&registry_at_kill, "run-death", "worker_pid");
+    let command_pid = service_pid_field(&registry_at_kill, "run-death", "command_pid");
+    let tunnel_pid_registry = service_pid_field(&registry_at_kill, "run-death", "tunnel_pid");
+    let tunnel_pid_ps = wait_for_tunnel_pid_for_port(port).unwrap_or(0);
+    let tunnel_pid = if tunnel_pid_registry > 0 {
+        tunnel_pid_registry
+    } else {
+        tunnel_pid_ps
+    };
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    guarded.command_pid = (command_pid > 0).then_some(command_pid);
+    let signaled = worker_pid > 0 && signal_single_pid(worker_pid, "TERM");
+    let worker_dead = worker_pid > 0 && wait_for_process_death(worker_pid);
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let parent_output = seen.lock().unwrap().clone();
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let command_dead = command_pid > 0 && wait_for_process_death(command_pid);
+    if tunnel_pid > 0 {
+        let _ = signal_single_pid(tunnel_pid, "KILL");
+    }
+    drop(origin_listener);
+    assert!(
+        reserved,
+        "the run must reserve its entry and record the worker pid"
+    );
+    assert!(
+        origin_bound,
+        "the test origin must bind after the reservation"
+    );
+    assert!(
+        marker_in_worker_log,
+        "worker.log must contain the run command marker before the worker is killed"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the recorded worker pid {worker_pid}"
+    );
+    assert!(
+        worker_dead,
+        "the recorded worker pid {worker_pid} must die after SIGTERM"
+    );
+    assert!(
+        exit_status.is_some_and(|status| !status.success()),
+        "the run parent must exit nonzero when its worker dies: {exit_status:?}"
+    );
+    assert!(
+        parent_output.contains("worker for 'run-death' exited before the tunnel came up"),
+        "the run parent must name the worker death: {parent_output}"
+    );
+    assert!(
+        !registry_after.contains("run-death"),
+        "the failed run must leave no entry behind: {registry_after}"
+    );
+    assert!(
+        command_pid > 0,
+        "the run must record a command pid before death: {registry_at_kill}"
+    );
+    assert!(
+        command_dead,
+        "the command pid {command_pid} must be dead after the worker death"
+    );
+}
+
+#[test]
+fn foreground_run_announces_tees_command_and_sigterm_kills_command() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let args = vec![
+        "run".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--name".to_string(),
+        "fg-run".to_string(),
+        "--foreground".to_string(),
+        "--".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "echo fg-run-marker; exec sleep 30".to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let child_pid = guarded.pid();
+    let announced = wait_for_captured_output(
+        &seen,
+        &[
+            "fg-run-marker",
+            "Started fg-run",
+            "Public:  https://fake-e2e-words.trycloudflare.com",
+        ],
+    );
+    let registry_at_announce = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let recorded_worker_pid = service_pid_field(&registry_at_announce, "fg-run", "worker_pid");
+    let command_pid = service_pid_field(&registry_at_announce, "fg-run", "command_pid");
+    let tunnel_pid = service_pid_field(&registry_at_announce, "fg-run", "tunnel_pid");
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    guarded.command_pid = (command_pid > 0).then_some(command_pid);
+    let worker_log_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/fg-run/worker.log");
+    let marker_in_worker_log = wait_for_file_contains(&worker_log_path, "fg-run-marker", 5);
+    let signaled = signal_single_pid(child_pid, "TERM");
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let stdout_final = seen.lock().unwrap().clone();
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let command_dead = command_pid > 0 && wait_for_process_death(command_pid);
+    let marker_in_worker_log_after = fs::read_to_string(&worker_log_path)
+        .map(|body| body.contains("fg-run-marker"))
+        .unwrap_or(false);
+    assert!(
+        announced,
+        "foreground run must tee the marker and announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        stdout_final.contains("fg-run-marker"),
+        "foreground run stdout must carry the command marker: {stdout_final}"
+    );
+    assert!(
+        stdout_final.contains("Started fg-run")
+            && stdout_final.contains("Public:  https://fake-e2e-words.trycloudflare.com"),
+        "foreground run must announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        registry_at_announce.contains("\"kind\":\"run\"")
+            && registry_at_announce.contains("\"foreground\":true"),
+        "foreground run must register kind run foreground: {registry_at_announce}"
+    );
+    assert_eq!(recorded_worker_pid, child_pid);
+    assert!(
+        command_pid > 0,
+        "foreground run must record the command pid: {registry_at_announce}"
+    );
+    assert!(
+        marker_in_worker_log,
+        "foreground run worker.log must contain the marker while live"
+    );
+    assert!(
+        marker_in_worker_log_after,
+        "foreground run worker.log must keep the marker after exit"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the foreground run child"
+    );
+    assert!(
+        exit_status.is_some_and(|status| status.success()),
+        "SIGTERM must take the foreground run down cleanly: {exit_status:?}"
+    );
+    assert!(
+        command_dead,
+        "the foreground run command pid {command_pid} must be dead after SIGTERM"
+    );
+    assert!(
+        !registry_after.contains("fg-run"),
+        "the foreground run entry must be removed on exit: {registry_after}"
+    );
+}
+
+#[test]
+fn foreground_hook_announces_records_and_sigterm_cleans_up() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let args = vec![
+        "hook".to_string(),
+        "--foreground".to_string(),
+        "--name".to_string(),
+        "fg-hook".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let child_pid = guarded.pid();
+    let announced = wait_for_captured_output(
+        &seen,
+        &[
+            "Started fg-hook",
+            "Public:  https://fake-e2e-words.trycloudflare.com",
+        ],
+    );
+    let registry_at_announce = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let recorded_worker_pid = service_pid_field(&registry_at_announce, "fg-hook", "worker_pid");
+    let tunnel_pid = service_pid_field(&registry_at_announce, "fg-hook", "tunnel_pid");
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    let body = "fg-hook-marker";
+    let post_request = format!(
+        "POST /marker HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let post_response = raw_http_exchange(port, &post_request);
+    let requests_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/fg-hook/requests.json");
+    let requests_contains_marker = wait_for_file_contains(&requests_path, body, 5);
+    let signaled = signal_single_pid(child_pid, "TERM");
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let stdout_final = seen.lock().unwrap().clone();
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let port_refused_after = wait_for_port_refusal(port);
+    assert!(
+        announced,
+        "foreground hook must announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        registry_at_announce.contains("\"kind\":\"hook\"")
+            && registry_at_announce.contains("\"foreground\":true"),
+        "foreground hook must register kind hook foreground: {registry_at_announce}"
+    );
+    assert_eq!(recorded_worker_pid, child_pid);
+    assert!(
+        tunnel_pid > 0,
+        "foreground hook must record a tunnel pid: {registry_at_announce}"
+    );
+    assert!(
+        post_response.contains("200") && post_response.contains("recorded"),
+        "the foreground hook POST must answer 200 recorded: {post_response}"
+    );
+    assert!(
+        requests_contains_marker,
+        "foreground hook requests.json must contain the marker"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the foreground hook child"
+    );
+    assert!(
+        exit_status.is_some_and(|status| status.success()),
+        "SIGTERM must take the foreground hook down cleanly: {exit_status:?}"
+    );
+    assert!(
+        !registry_after.contains("fg-hook"),
+        "the foreground hook entry must be removed on exit: {registry_after}"
+    );
+    assert!(
+        port_refused_after,
+        "the foreground hook port must refuse after exit"
+    );
+}
+
+#[test]
+fn foreground_drop_announces_token_and_sigterm_cleans_up() {
+    let dir = TempDir::new().unwrap();
+    let bucket = dir.path().join("bucket");
+    fs::create_dir_all(&bucket).unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let port = dead_loopback_port();
+    let bucket_arg = bucket.to_string_lossy().into_owned();
+    let args = vec![
+        "drop".to_string(),
+        bucket_arg,
+        "--foreground".to_string(),
+        "--name".to_string(),
+        "fg-drop".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--token".to_string(),
+        "e2e-drop-token".to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let child_pid = guarded.pid();
+    let announced = wait_for_captured_output(
+        &seen,
+        &[
+            "Token:   e2e-drop-token",
+            "Started fg-drop",
+            "Public:  https://fake-e2e-words.trycloudflare.com",
+        ],
+    );
+    let registry_at_announce = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let recorded_worker_pid = service_pid_field(&registry_at_announce, "fg-drop", "worker_pid");
+    let tunnel_pid = service_pid_field(&registry_at_announce, "fg-drop", "tunnel_pid");
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    let token_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/fg-drop/drop-token");
+    let stored_token = fs::read_to_string(&token_path)
+        .map(|body| body.trim().to_string())
+        .unwrap_or_default();
+    let origin_accepts = wait_for_port_accept(port);
+    let signaled = signal_single_pid(child_pid, "TERM");
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let stdout_final = seen.lock().unwrap().clone();
+    let token_at = stdout_final.find("Token:");
+    let started_at = stdout_final.find("Started fg-drop");
+    let token_before_started = match (token_at, started_at) {
+        (Some(token_pos), Some(started_pos)) => token_pos < started_pos,
+        _ => false,
+    };
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let port_refused_after = wait_for_port_refusal(port);
+    assert!(
+        announced,
+        "foreground drop must print Token and announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        token_before_started,
+        "foreground drop must print its token before Started: {stdout_final}"
+    );
+    assert!(
+        registry_at_announce.contains("\"kind\":\"drop\"")
+            && registry_at_announce.contains("\"foreground\":true"),
+        "foreground drop must register kind drop foreground: {registry_at_announce}"
+    );
+    assert_eq!(recorded_worker_pid, child_pid);
+    assert!(
+        tunnel_pid > 0,
+        "foreground drop must record a tunnel pid: {registry_at_announce}"
+    );
+    assert_eq!(stored_token, "e2e-drop-token");
+    assert!(
+        origin_accepts,
+        "the foreground drop origin must accept connections"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the foreground drop child"
+    );
+    assert!(
+        exit_status.is_some_and(|status| status.success()),
+        "SIGTERM must take the foreground drop down cleanly: {exit_status:?}"
+    );
+    assert!(
+        !registry_after.contains("fg-drop"),
+        "the foreground drop entry must be removed on exit: {registry_after}"
+    );
+    assert!(
+        port_refused_after,
+        "the foreground drop port must refuse after exit"
+    );
+}
+
+#[test]
+fn foreground_proxy_announces_and_sigterm_leaves_upstream_accepting() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let upstream =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral upstream listener");
+    let port = upstream.local_addr().expect("local addr").port();
+    let args = vec![
+        "proxy".to_string(),
+        port.to_string(),
+        "--foreground".to_string(),
+        "--name".to_string(),
+        "fg-proxy".to_string(),
+    ];
+    let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+    let child_pid = guarded.pid();
+    let announced = wait_for_captured_output(
+        &seen,
+        &[
+            "Started fg-proxy",
+            "Public:  https://fake-e2e-words.trycloudflare.com",
+        ],
+    );
+    let registry_at_announce = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let recorded_worker_pid = service_pid_field(&registry_at_announce, "fg-proxy", "worker_pid");
+    let tunnel_pid = service_pid_field(&registry_at_announce, "fg-proxy", "tunnel_pid");
+    guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+    let signaled = signal_single_pid(child_pid, "TERM");
+    let exit_status = captured_child_exit(&mut guarded.child);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let stdout_final = seen.lock().unwrap().clone();
+    let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let upstream_accepts_after = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok();
+    assert!(
+        announced,
+        "foreground proxy must announce Started and Public: {stdout_final}"
+    );
+    assert!(
+        registry_at_announce.contains("\"kind\":\"proxy\"")
+            && registry_at_announce.contains("\"foreground\":true"),
+        "foreground proxy must register kind proxy foreground: {registry_at_announce}"
+    );
+    assert_eq!(recorded_worker_pid, child_pid);
+    assert!(
+        tunnel_pid > 0,
+        "foreground proxy must record a tunnel pid: {registry_at_announce}"
+    );
+    assert!(
+        signaled,
+        "SIGTERM must be delivered to the foreground proxy child"
+    );
+    assert!(
+        exit_status.is_some_and(|status| status.success()),
+        "SIGTERM must take the foreground proxy down cleanly: {exit_status:?}"
+    );
+    assert!(
+        !registry_after.contains("fg-proxy"),
+        "the foreground proxy entry must be removed on exit: {registry_after}"
+    );
+    assert!(
+        upstream_accepts_after,
+        "the operator upstream listener must still accept after foreground proxy exit"
+    );
+}
+
+#[test]
+fn vanished_registry_entry_fails_static_and_run_parents_before_tunnel_up() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("bin");
+    install_fake_cloudflared(&bin_dir, DELAYED_PUBLISHING_CLOUDFLARED);
+    let path_env = path_env_prepending(&bin_dir);
+    let phase_a = {
+        let site = dir.path().join("site-a");
+        fs::create_dir_all(&site).unwrap();
+        let port = dead_loopback_port();
+        let args = vec![
+            site.to_string_lossy().into_owned(),
+            "--name".to_string(),
+            "vanish-static".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+        ];
+        let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+        let reserved = wait_for_recorded_worker_pid(dir.path(), "vanish-static");
+        let registry_at_vanish = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+        let worker_pid = service_pid_field(&registry_at_vanish, "vanish-static", "worker_pid");
+        let tunnel_pid = wait_for_tunnel_pid_for_port(port).unwrap_or(0);
+        guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+        if reserved {
+            seed_registry(dir.path(), "{\"next_id\":2,\"services\":[]}");
+        }
+        let exit_status = captured_child_exit(&mut guarded.child);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let output = seen.lock().unwrap().clone();
+        let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+        let worker_dead = worker_pid > 0 && wait_for_process_death(worker_pid);
+        let tunnel_dead = tunnel_pid > 0 && wait_for_process_death(tunnel_pid);
+        (
+            reserved,
+            worker_pid,
+            tunnel_pid,
+            exit_status,
+            output,
+            registry_after,
+            worker_dead,
+            tunnel_dead,
+        )
+    };
+    let phase_b = {
+        let port = dead_loopback_port();
+        let args = vec![
+            "run".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "--name".to_string(),
+            "vanish-run".to_string(),
+            "--".to_string(),
+            "sleep".to_string(),
+            "30".to_string(),
+        ];
+        let (mut guarded, seen, readers) = spawn_guarded_ft(&args, dir.path(), &path_env);
+        let reserved = wait_for_recorded_worker_pid(dir.path(), "vanish-run");
+        let origin_listener = if reserved {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()
+        } else {
+            None
+        };
+        let origin_bound = origin_listener.is_some();
+        let registry_at_vanish = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+        let worker_pid = service_pid_field(&registry_at_vanish, "vanish-run", "worker_pid");
+        let command_pid = service_pid_field(&registry_at_vanish, "vanish-run", "command_pid");
+        let tunnel_pid = wait_for_tunnel_pid_for_port(port).unwrap_or(0);
+        guarded.tunnel_pid = (tunnel_pid > 0).then_some(tunnel_pid);
+        guarded.command_pid = (command_pid > 0).then_some(command_pid);
+        if reserved {
+            seed_registry(dir.path(), "{\"next_id\":2,\"services\":[]}");
+        }
+        let exit_status = captured_child_exit(&mut guarded.child);
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let output = seen.lock().unwrap().clone();
+        let registry_after = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+        let worker_dead = worker_pid > 0 && wait_for_process_death(worker_pid);
+        let tunnel_dead = tunnel_pid > 0 && wait_for_process_death(tunnel_pid);
+        drop(origin_listener);
+        (
+            reserved,
+            origin_bound,
+            worker_pid,
+            tunnel_pid,
+            exit_status,
+            output,
+            registry_after,
+            worker_dead,
+            tunnel_dead,
+        )
+    };
+    let (
+        a_reserved,
+        a_worker_pid,
+        a_tunnel_pid,
+        a_exit_status,
+        a_output,
+        a_registry_after,
+        a_worker_dead,
+        a_tunnel_dead,
+    ) = phase_a;
+    let (
+        b_reserved,
+        b_origin_bound,
+        b_worker_pid,
+        b_tunnel_pid,
+        b_exit_status,
+        b_output,
+        b_registry_after,
+        b_worker_dead,
+        b_tunnel_dead,
+    ) = phase_b;
+    assert!(
+        a_reserved,
+        "the static vanish phase must reserve and record its worker pid"
+    );
+    assert!(
+        a_worker_pid > 0,
+        "the static vanish phase must capture a worker pid"
+    );
+    assert!(
+        a_exit_status.is_some_and(|status| !status.success()),
+        "the static parent must exit nonzero when its entry vanishes: {a_exit_status:?}"
+    );
+    assert!(
+        a_output.contains("worker for 'vanish-static' exited before the tunnel came up"),
+        "the static parent must name the vanished entry failure: {a_output}"
+    );
+    assert!(
+        a_worker_dead,
+        "the static worker pid {a_worker_pid} must be dead"
+    );
+    assert!(
+        a_tunnel_pid > 0,
+        "the static vanish phase must capture a tunnel pid"
+    );
+    assert!(
+        a_tunnel_dead,
+        "the static tunnel pid {a_tunnel_pid} must be dead"
+    );
+    assert!(
+        !a_registry_after.contains("vanish-static"),
+        "the static registry must stay empty of the vanished name: {a_registry_after}"
+    );
+    assert!(
+        b_reserved,
+        "the run vanish phase must reserve and record its worker pid"
+    );
+    assert!(
+        b_origin_bound,
+        "the run vanish phase origin must bind after reserve"
+    );
+    assert!(
+        b_worker_pid > 0,
+        "the run vanish phase must capture a worker pid"
+    );
+    assert!(
+        b_exit_status.is_some_and(|status| !status.success()),
+        "the run parent must exit nonzero when its entry vanishes: {b_exit_status:?}"
+    );
+    assert!(
+        b_output.contains("worker for 'vanish-run' exited before the tunnel came up"),
+        "the run parent must name the vanished entry failure: {b_output}"
+    );
+    assert!(
+        b_worker_dead,
+        "the run worker pid {b_worker_pid} must be dead"
+    );
+    assert!(
+        b_tunnel_pid > 0,
+        "the run vanish phase must capture a tunnel pid"
+    );
+    assert!(
+        b_tunnel_dead,
+        "the run tunnel pid {b_tunnel_pid} must be dead"
+    );
+    assert!(
+        !b_registry_after.contains("vanish-run"),
+        "the run registry must stay empty of the vanished name: {b_registry_after}"
+    );
+}

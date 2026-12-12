@@ -175,4 +175,21 @@ mod tests {
             "npm run dev"
         );
     }
+
+    #[test]
+    fn last_reason_prefers_worker_log_then_tunnel_log_then_empty() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().join("ft-state"));
+        state.ensure().expect("ensure state");
+        state.ensure_service_dir("svc").expect("ensure service dir");
+        std::fs::write(state.worker_log("svc"), "worker-first\nw-last\n")
+            .expect("write worker log");
+        std::fs::write(state.tunnel_log("svc"), "tunnel-first\nt-last\n")
+            .expect("write tunnel log");
+        assert_eq!(last_reason(&state, "svc"), ":\n  w-last");
+        std::fs::remove_file(state.worker_log("svc")).expect("remove worker log");
+        assert_eq!(last_reason(&state, "svc"), ":\n  t-last");
+        std::fs::remove_file(state.tunnel_log("svc")).expect("remove tunnel log");
+        assert_eq!(last_reason(&state, "svc"), "");
+    }
 }
