@@ -356,18 +356,30 @@ pub struct TunnelSession {
     pub tunnel_pid: Option<u32>,
     #[allow(dead_code)]
     pub ready_url: Option<String>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    drain_tasks: Vec<tokio::task::JoinHandle<()>>,
+    watcher_tasks: Vec<tokio::task::JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
     cleanup_paths: Vec<PathBuf>,
 }
 
 impl TunnelSession {
     pub async fn shutdown(&mut self, signal_child: bool) {
+        self.closing.store(true, Ordering::Release);
+        for task in self.watcher_tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
         if signal_child {
             cloudflared::shutdown(self.tunnel_pid, &mut self.child).await;
         }
-        for task in self.tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
+        for mut task in self.drain_tasks.drain(..) {
+            if tokio::time::timeout(std::time::Duration::from_millis(250), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
         for path in self.cleanup_paths.drain(..) {
             let _ = tokio::fs::remove_file(&path).await;
@@ -385,8 +397,8 @@ fn parse_backend_kind(value: &str) -> Result<TunnelBackendKind> {
     }
 }
 
-fn required_profile(args: &BackendArgs, kind: TunnelBackendKind) -> Result<&str> {
-    match args.profile.as_deref() {
+fn required_profile(profile: Option<&str>, kind: TunnelBackendKind) -> Result<&str> {
+    match profile {
         Some(p) if !p.is_empty() => Ok(p),
         _ => bail!("--profile is required for backend '{}'", kind.as_str()),
     }
@@ -416,17 +428,25 @@ pub fn resolve_backend(
     name: &str,
     service_id: u64,
 ) -> Result<ResolvedBackend> {
-    let kind = match &args.backend {
-        Some(k) => *k,
-        None => match &config.default_backend {
-            Some(s) => parse_backend_kind(s)?,
-            None => TunnelBackendKind::CloudflareQuick,
-        },
+    let (kind, effective_profile) = if let Some(k) = &args.backend {
+        (*k, args.profile.as_deref())
+    } else if let Some(p) = args.profile.as_deref().filter(|p| !p.is_empty()) {
+        let Some(found) = config.profiles.get(p) else {
+            bail!("profile '{p}' is not defined in the config file");
+        };
+        (found.kind(), Some(p))
+    } else if let Some(s) = &config.default_backend {
+        match config.profiles.get(s) {
+            Some(found) => (found.kind(), Some(s.as_str())),
+            None => (parse_backend_kind(s)?, None),
+        }
+    } else {
+        (TunnelBackendKind::CloudflareQuick, None)
     };
     match kind {
         TunnelBackendKind::CloudflareQuick => Ok(ResolvedBackend::CloudflareQuick),
         TunnelBackendKind::CloudflareNamed => {
-            let profile = required_profile(args, kind)?;
+            let profile = required_profile(effective_profile, kind)?;
             let ProfileConfig::CloudflareNamed(p) = lookup_profile(config, profile, kind)? else {
                 bail!("profile '{profile}' is not a cloudflare-named profile");
             };
@@ -447,7 +467,7 @@ pub fn resolve_backend(
             }))
         }
         TunnelBackendKind::Sish => {
-            let profile = required_profile(args, kind)?;
+            let profile = required_profile(effective_profile, kind)?;
             let ProfileConfig::Sish(p) = lookup_profile(config, profile, kind)? else {
                 bail!("profile '{profile}' is not a sish profile");
             };
@@ -477,7 +497,7 @@ pub fn resolve_backend(
             }))
         }
         TunnelBackendKind::Frp => {
-            let profile = required_profile(args, kind)?;
+            let profile = required_profile(effective_profile, kind)?;
             let ProfileConfig::Frp(p) = lookup_profile(config, profile, kind)? else {
                 bail!("profile '{profile}' is not an frp profile");
             };
@@ -578,10 +598,14 @@ fn publish_once(
     state: &StateDir,
     spec: &TunnelSpec,
     found: &Arc<AtomicBool>,
+    closing: &Arc<AtomicBool>,
     sink: &DrainSink,
     url: String,
     tunnel_pid: Option<u32>,
 ) {
+    if closing.load(Ordering::Acquire) {
+        return;
+    }
     if found.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -600,6 +624,7 @@ async fn drain_stream<R>(
     state: StateDir,
     spec: TunnelSpec,
     found: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     tunnel_pid: Option<u32>,
     log_writer: Arc<Mutex<tokio::fs::File>>,
 ) where
@@ -621,7 +646,7 @@ async fn drain_stream<R>(
                 if !found.load(Ordering::Acquire)
                     && let LineVerdict::Ready(url) = backend.observe_line(&line)
                 {
-                    publish_once(&state, &spec, &found, &sink, url, tunnel_pid);
+                    publish_once(&state, &spec, &found, &closing, &sink, url, tunnel_pid);
                 }
             }
             Ok(None) => break,
@@ -635,11 +660,13 @@ async fn drain_stream<R>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn watch_pidfile(
     pidfile: PathBuf,
     state: StateDir,
     spec: TunnelSpec,
     found: Arc<AtomicBool>,
+    closing: Arc<AtomicBool>,
     sink: DrainSink,
     ready_url: String,
     tunnel_pid: Option<u32>,
@@ -653,7 +680,9 @@ async fn watch_pidfile(
             continue;
         };
         if tunnel_pid.is_none() || tunnel_pid == Some(pid) {
-            publish_once(&state, &spec, &found, &sink, ready_url, tunnel_pid);
+            publish_once(
+                &state, &spec, &found, &closing, &sink, ready_url, tunnel_pid,
+            );
             break;
         }
     }
@@ -679,27 +708,31 @@ pub async fn spawn_and_drain(
     };
 
     let found = Arc::new(AtomicBool::new(false));
-    let mut tasks = Vec::new();
+    let closing = Arc::new(AtomicBool::new(false));
+    let mut drain_tasks = Vec::new();
+    let mut watcher_tasks = Vec::new();
     if let Some(out) = child.stdout.take() {
-        tasks.push(tokio::spawn(drain_stream(
+        drain_tasks.push(tokio::spawn(drain_stream(
             BufReader::new(out),
             backend.clone(),
             sink.clone(),
             state.clone(),
             spec.clone(),
             found.clone(),
+            closing.clone(),
             tunnel_pid,
             log_writer.clone(),
         )));
     }
     if let Some(err) = child.stderr.take() {
-        tasks.push(tokio::spawn(drain_stream(
+        drain_tasks.push(tokio::spawn(drain_stream(
             BufReader::new(err),
             backend.clone(),
             sink.clone(),
             state.clone(),
             spec.clone(),
             found.clone(),
+            closing.clone(),
             tunnel_pid,
             log_writer.clone(),
         )));
@@ -708,25 +741,36 @@ pub async fn spawn_and_drain(
     let fallback_url = prepared.ready_url.clone().or_else(|| backend.public_url());
     if let Some(pidfile) = &prepared.pidfile {
         if let Some(ready_url) = &fallback_url {
-            tasks.push(tokio::spawn(watch_pidfile(
+            watcher_tasks.push(tokio::spawn(watch_pidfile(
                 pidfile.clone(),
                 state.clone(),
                 spec.clone(),
                 found.clone(),
+                closing.clone(),
                 sink.clone(),
                 ready_url.clone(),
                 tunnel_pid,
             )));
         }
     } else if let Some(ready_url) = &prepared.ready_url {
-        publish_once(state, spec, &found, &sink, ready_url.clone(), tunnel_pid);
+        publish_once(
+            state,
+            spec,
+            &found,
+            &closing,
+            &sink,
+            ready_url.clone(),
+            tunnel_pid,
+        );
     }
 
     Ok(TunnelSession {
         child,
         tunnel_pid,
         ready_url: prepared.ready_url,
-        tasks,
+        drain_tasks,
+        watcher_tasks,
+        closing,
         cleanup_paths: prepared.cleanup_paths,
     })
 }
@@ -955,5 +999,32 @@ mod tests {
             resolved.public_url().as_deref(),
             Some("https://api.t.example.com")
         );
+    }
+
+    #[test]
+    fn resolve_profile_without_backend_uses_the_profile_kind() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: None,
+            profile: Some("home".to_string()),
+            hostname: None,
+            subdomain: Some("api".to_string()),
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("resolve sish via profile");
+        assert_eq!(resolved.kind(), TunnelBackendKind::Sish);
+        assert_eq!(resolved.profile(), Some("home"));
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+    }
+
+    #[test]
+    fn resolve_default_backend_naming_a_profile_uses_that_profile() {
+        let mut cfg = named_config();
+        cfg.default_backend = Some("work".to_string());
+        let args = BackendArgs::default();
+        let resolved =
+            resolve_backend(&args, &cfg, "svc", 1).expect("resolve named via default profile");
+        assert_eq!(resolved.kind(), TunnelBackendKind::CloudflareNamed);
+        assert_eq!(resolved.profile(), Some("work"));
+        assert_eq!(resolved.hostname(), Some("app.example.com"));
     }
 }
