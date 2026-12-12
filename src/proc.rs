@@ -14,6 +14,16 @@ pub enum ProcessIdentity {
     },
 }
 
+#[cfg(any(windows, test))]
+fn image_name_matches(image_path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let start = image_path.rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+    let file_name = &image_path[start..];
+    !file_name.is_empty() && file_name.eq_ignore_ascii_case(want)
+}
+
 /// Spawn the command child with `PORT=port`; on Unix it leads its own group
 /// ([`own_process_group`]) so [`shutdown_child_command`] takes the subtree down.
 /// Linux PDEATHSIG kills only this child on hard kill; grandchildren survive.
@@ -158,7 +168,10 @@ pub fn pid_matches(pid: u32, needle: &str) -> bool {
 
 #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 fn cmdline_identity_matches(pid: u32, needle: &str) -> bool {
-    !needle.is_empty() && cmdline_contains(pid, needle)
+    !needle.is_empty()
+        && cmdline_argv(pid)
+            .iter()
+            .any(|arg| arg.as_slice() == needle.as_bytes())
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -166,10 +179,33 @@ fn cmdline_identity_matches(_pid: u32, _needle: &str) -> bool {
     false
 }
 
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+fn argv0_image_matches(pid: u32, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let argv = cmdline_argv(pid);
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let start = first
+        .iter()
+        .rposition(|b| *b == b'/')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let file_name = &first[start..];
+    !file_name.is_empty() && file_name == name.as_bytes()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn argv0_image_matches(_pid: u32, _name: &str) -> bool {
+    false
+}
+
 #[cfg(unix)]
 pub fn pid_matches_identity(pid: u32, identity: &ProcessIdentity) -> bool {
     match identity {
-        ProcessIdentity::Image(name) => !name.is_empty() && pid_matches(pid, name),
+        ProcessIdentity::Image(name) => argv0_image_matches(pid, name),
         ProcessIdentity::CmdlineContains { unix_needle, .. } => {
             cmdline_identity_matches(pid, unix_needle)
         }
@@ -238,6 +274,10 @@ mod windows_proc {
             let Some(h) = open(pid) else {
                 return None;
             };
+            if WaitForSingleObject(h, 0) != WAIT_TIMEOUT {
+                let _ = CloseHandle(h);
+                return None;
+            }
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
@@ -245,9 +285,7 @@ mod windows_proc {
             if ok == 0 {
                 return None;
             }
-            String::from_utf16(&buf[..len as usize])
-                .ok()
-                .map(|s| s.to_ascii_lowercase())
+            String::from_utf16(&buf[..len as usize]).ok()
         }
     }
 
@@ -257,7 +295,9 @@ mod windows_proc {
             "cloudflared" => "cloudflared.exe",
             _ => return false,
         };
-        image_path(pid).map(|p| p.ends_with(want)).unwrap_or(false)
+        image_path(pid)
+            .map(|p| super::image_name_matches(&p, want))
+            .unwrap_or(false)
     }
 
     pub fn pid_alive(pid: u32) -> bool {
@@ -271,12 +311,14 @@ mod windows_proc {
                 if name.is_empty() {
                     return false;
                 }
-                let want = if name.ends_with(".exe") {
+                let want = if name.to_ascii_lowercase().ends_with(".exe") {
                     (*name).to_string()
                 } else {
                     format!("{name}.exe")
                 };
-                image_path(pid).map(|p| p.ends_with(&want)).unwrap_or(false)
+                image_path(pid)
+                    .map(|p| super::image_name_matches(&p, &want))
+                    .unwrap_or(false)
             }
             ProcessIdentity::CmdlineContains {
                 unix_needle,
@@ -284,7 +326,9 @@ mod windows_proc {
             } => {
                 !unix_needle.is_empty()
                     && !img.is_empty()
-                    && image_path(pid).map(|p| p.ends_with(img)).unwrap_or(false)
+                    && image_path(pid)
+                        .map(|p| super::image_name_matches(&p, img))
+                        .unwrap_or(false)
             }
             ProcessIdentity::CmdlineContains {
                 windows_image: None,
@@ -440,12 +484,24 @@ pub async fn shutdown_process_group(pgid: u32) {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unused_async)]
 pub async fn terminate_orphan_with(pid: u32, identity: &ProcessIdentity) {
     if !pid_matches_identity(pid, identity) {
         return;
     }
     let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+    let deadline = std::time::Duration::from_millis(1500);
+    let step = std::time::Duration::from_millis(50);
+    let mut waited = std::time::Duration::ZERO;
+    while waited < deadline {
+        tokio::time::sleep(step).await;
+        waited += step;
+        if !pid_matches_identity(pid, identity) {
+            return;
+        }
+    }
+    if pid_matches_identity(pid, identity) {
+        let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+    }
 }
 
 #[cfg(not(unix))]
@@ -496,6 +552,24 @@ fn cmdline_contains(pid: u32, needle: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn cmdline_argv(pid: u32) -> Vec<Vec<u8>> {
+    let path = std::path::Path::new("/proc")
+        .join(pid.to_string())
+        .join("cmdline");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut argv: Vec<Vec<u8>> = bytes.split(|b| *b == 0).map(|arg| arg.to_vec()).collect();
+    if bytes.last() == Some(&0) {
+        argv.pop();
+    }
+    argv
+}
+
 #[cfg(target_os = "macos")]
 const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
 
@@ -503,7 +577,7 @@ const MAX_PROCARGS_BYTES: usize = 1024 * 1024;
 // search ONLY the argv region, never envv, so a foreign env var cannot match.
 // Works for same-uid processes without root.
 #[cfg(target_os = "macos")]
-fn cmdline_contains(pid: u32, needle: &str) -> bool {
+fn read_procargs2(pid: u32) -> Option<Vec<u8>> {
     let mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
     let rc = unsafe {
@@ -517,10 +591,10 @@ fn cmdline_contains(pid: u32, needle: &str) -> bool {
         )
     };
     if rc != 0 || size == 0 {
-        return false;
+        return None;
     }
     if size > MAX_PROCARGS_BYTES {
-        return false;
+        return None;
     }
     let mut buf = vec![0u8; size];
     let rc = unsafe {
@@ -534,24 +608,43 @@ fn cmdline_contains(pid: u32, needle: &str) -> bool {
         )
     };
     if rc != 0 {
-        return false;
+        return None;
     }
-    argv_contains(&buf, needle)
+    Some(buf[..size].to_vec())
 }
 
 #[cfg(target_os = "macos")]
-fn argv_contains(blob: &[u8], needle: &str) -> bool {
+fn cmdline_contains(pid: u32, needle: &str) -> bool {
+    match read_procargs2(pid) {
+        Some(blob) => argv_contains(&blob, needle),
+        None => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cmdline_argv(pid: u32) -> Vec<Vec<u8>> {
+    match read_procargs2(pid) {
+        Some(blob) => argv_entries(&blob)
+            .iter()
+            .map(|entry| entry.to_vec())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn argv_entries(blob: &[u8]) -> Vec<&[u8]> {
     if blob.len() < 4 {
-        return false;
+        return Vec::new();
     }
     let argc = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
     if argc == 0 {
-        return false;
+        return Vec::new();
     }
     let mut pos = 4;
 
     let Some(exec_end) = blob[pos..].iter().position(|&b| b == 0) else {
-        return false;
+        return Vec::new();
     };
     pos += exec_end + 1;
 
@@ -561,25 +654,31 @@ fn argv_contains(blob: &[u8], needle: &str) -> bool {
         pos += 1;
     }
 
-    let needle_bytes = needle.as_bytes();
+    let mut entries = Vec::new();
     for _ in 0..argc {
         if pos >= blob.len() {
-            return false;
+            break;
         }
         let entry_end = blob[pos..]
             .iter()
             .position(|&b| b == 0)
             .map(|e| pos + e)
             .unwrap_or(blob.len());
-        if memmem(&blob[pos..entry_end], needle_bytes) {
-            return true;
-        }
+        entries.push(&blob[pos..entry_end]);
         if entry_end >= blob.len() {
-            return false;
+            break;
         }
         pos = entry_end + 1;
     }
-    false
+    entries
+}
+
+#[cfg(target_os = "macos")]
+fn argv_contains(blob: &[u8], needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    argv_entries(blob)
+        .iter()
+        .any(|entry| memmem(entry, needle_bytes))
 }
 
 #[cfg(target_os = "macos")]
@@ -947,6 +1046,28 @@ mod tests {
         decoy
     }
 
+    fn spawn_arg0_decoy(arg0: &str) -> GroupDecoy {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sh")
+            .arg0(arg0)
+            .arg("-c")
+            .arg("while :; do sleep 30; done")
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn arg0 decoy sh");
+        let decoy = GroupDecoy { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_matches(decoy.pid(), "while :; do sleep 30; done") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "arg0 decoy never became probe-ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        decoy
+    }
+
     async fn wait_for_decoy_exit(child: &mut std::process::Child, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while child.try_wait().expect("try_wait the decoy").is_none() {
@@ -1065,13 +1186,190 @@ mod tests {
 
     #[tokio::test]
     async fn terminate_orphan_and_foreground_stop_identity_matched_decoys() {
-        let mut orphan = spawn_group_decoy("while :; do sleep 30; done", Some("cloudflared"));
+        let mut orphan = spawn_arg0_decoy("cloudflared");
         terminate_orphan(orphan.pid());
         wait_for_decoy_exit(&mut orphan.child, "the cloudflared-matched decoy").await;
 
         let mut foreground = spawn_group_decoy("while :; do sleep 30; done", Some("--foreground"));
         terminate_foreground(foreground.pid());
         wait_for_decoy_exit(&mut foreground.child, "the --foreground-matched decoy").await;
+    }
+
+    #[test]
+    fn image_identity_requires_argv0_file_name() {
+        let by_other_element = spawn_group_decoy("while :; do sleep 30; done", Some("cloudflared"));
+        assert!(
+            !pid_matches_identity(
+                by_other_element.pid(),
+                &ProcessIdentity::Image("cloudflared")
+            ),
+            "cloudflared in a non-argv0 element must not satisfy an Image identity"
+        );
+        let by_directory = spawn_arg0_decoy("/opt/cloudflared/bin/sh");
+        assert!(
+            !pid_matches_identity(by_directory.pid(), &ProcessIdentity::Image("cloudflared")),
+            "cloudflared in argv0's directory path must not satisfy an Image identity"
+        );
+        let by_arg0 = spawn_arg0_decoy("cloudflared");
+        assert!(
+            pid_matches_identity(by_arg0.pid(), &ProcessIdentity::Image("cloudflared")),
+            "argv0 cloudflared must satisfy an Image identity"
+        );
+        let by_path = spawn_arg0_decoy("/usr/local/bin/cloudflared");
+        assert!(
+            pid_matches_identity(by_path.pid(), &ProcessIdentity::Image("cloudflared")),
+            "argv0 whose file name is cloudflared must satisfy an Image identity"
+        );
+    }
+
+    #[test]
+    fn cmdline_identity_requires_an_exact_argv_element() {
+        let decoy = spawn_group_decoy("while :; do sleep 30; done", Some("ft-exact-needle-extra"));
+        assert!(
+            !pid_matches_identity(
+                decoy.pid(),
+                &ProcessIdentity::CmdlineContains {
+                    unix_needle: "ft-exact-needle".to_string(),
+                    windows_image: None
+                }
+            ),
+            "a needle that is only a substring of an argv element must not match"
+        );
+        assert!(
+            pid_matches_identity(
+                decoy.pid(),
+                &ProcessIdentity::CmdlineContains {
+                    unix_needle: "ft-exact-needle-extra".to_string(),
+                    windows_image: None
+                }
+            ),
+            "a needle equal to a whole argv element must match"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_orphan_with_escalates_to_sigkill_after_the_grace_for_a_term_ignoring_decoy()
+    {
+        let mut stubborn = spawn_group_decoy(
+            "trap '' TERM; echo ready; while :; do sleep 30; done",
+            Some("ft-term-ignoring-needle"),
+        );
+        {
+            use std::io::BufRead;
+            let stdout = stubborn
+                .child
+                .stdout
+                .take()
+                .expect("the stubborn decoy stdout must be piped");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("the stubborn decoy must announce its trap");
+                    line
+                }),
+            )
+            .await
+            .expect("the stubborn decoy must announce its trap within five seconds")
+            .expect("the blocking readiness read must complete");
+            assert_eq!(line.trim(), "ready");
+        }
+        let identity = ProcessIdentity::CmdlineContains {
+            unix_needle: "ft-term-ignoring-needle".to_string(),
+            windows_image: None,
+        };
+        assert!(pid_matches_identity(stubborn.pid(), &identity));
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            terminate_orphan_with(stubborn.pid(), &identity),
+        )
+        .await
+        .expect("the TERM-ignoring decoy teardown must complete within the bound");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1400),
+            "a decoy ignoring SIGTERM must receive the full grace before SIGKILL, took {:?}",
+            started.elapsed()
+        );
+        wait_for_decoy_exit(&mut stubborn.child, "the TERM-ignoring decoy").await;
+    }
+
+    #[tokio::test]
+    async fn terminate_orphan_with_does_not_sigkill_a_decoy_that_exits_on_term() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut decoy = spawn_group_decoy(
+            "while :; do sleep 30; done",
+            Some("ft-term-responsive-needle"),
+        );
+        let identity = ProcessIdentity::CmdlineContains {
+            unix_needle: "ft-term-responsive-needle".to_string(),
+            windows_image: None,
+        };
+        assert!(pid_matches_identity(decoy.pid(), &identity));
+        let started = std::time::Instant::now();
+        terminate_orphan_with(decoy.pid(), &identity).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1400),
+            "a decoy exiting on SIGTERM must not be held for the SIGKILL grace, took {:?}",
+            started.elapsed()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = decoy.child.try_wait().expect("try_wait the decoy") {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the TERM-responsive decoy did not die within the bound"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "a decoy exiting on SIGTERM must die by SIGTERM, not SIGKILL: {status:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminate_orphan_with_refuses_a_foreign_pid() {
+        let mut decoy = spawn_group_decoy("while :; do sleep 30; done", Some("ft-foreign-needle"));
+        let identity = ProcessIdentity::CmdlineContains {
+            unix_needle: "ft-term-responsive-needle".to_string(),
+            windows_image: None,
+        };
+        assert!(!pid_matches_identity(decoy.pid(), &identity));
+        terminate_orphan_with(decoy.pid(), &identity).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            decoy
+                .child
+                .try_wait()
+                .expect("try_wait the decoy")
+                .is_none(),
+            "a foreign pid must never be signalled through terminate_orphan_with"
+        );
+    }
+}
+
+#[cfg(test)]
+mod image_name_tests {
+    use super::*;
+
+    #[test]
+    fn image_name_matches_compares_the_exact_file_name_case_insensitively() {
+        assert!(image_name_matches(r"c:\x\ft.exe", "ft.exe"));
+        assert!(image_name_matches(r"C:\X\FT.EXE", "ft.exe"));
+        assert!(image_name_matches("ft.exe", "ft.exe"));
+        assert!(image_name_matches("c:/x/ft.exe", "ft.exe"));
+        assert!(!image_name_matches(r"c:\x\swift.exe", "ft.exe"));
+        assert!(!image_name_matches(r"c:\x\myfrpc.exe", "frpc.exe"));
+        assert!(!image_name_matches(r"c:\x\ft.exe", ""));
+        assert!(!image_name_matches("", "ft.exe"));
+        assert!(!image_name_matches(r"c:\x\", "ft.exe"));
     }
 }
 
@@ -1125,6 +1423,32 @@ mod sish_identity_tests {
         }
     }
 
+    fn sish_service(subdomain: &str, port: u16) -> crate::model::Service {
+        crate::model::Service {
+            id: 1,
+            name: "alpha".to_string(),
+            kind: crate::model::ServiceKind::Proxy,
+            dir: None,
+            port,
+            local_url: format!("http://127.0.0.1:{port}"),
+            public_url: None,
+            worker_pid: 123_456,
+            tunnel_pid: None,
+            static_flags: Default::default(),
+            command_pid: None,
+            created_at: crate::model::now_utc(),
+            state_dir: std::path::PathBuf::from("/tmp/state"),
+            foreground: false,
+            backend: crate::model::TunnelBackendKind::Sish,
+            profile: None,
+            hostname: None,
+            subdomain: Some(subdomain.to_string()),
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
+        }
+    }
+
     fn spawn_sish_decoy(extra_args: &[&str], ready_needle: &str) -> SishDecoy {
         use std::os::unix::process::CommandExt;
         let child = std::process::Command::new("sh")
@@ -1151,15 +1475,16 @@ mod sish_identity_tests {
 
     #[tokio::test]
     async fn sish_identity_matches_only_the_decoy_carrying_our_forward_spec() {
-        let needle = crate::model::sish_forward_spec(Some("mysub-42"), 8080);
-        assert_eq!(needle, "mysub-42:80:127.0.0.1:8080");
-        assert!(needle.contains(":80:127.0.0.1:"));
-        assert_ne!(needle, "ssh");
+        let spec = crate::model::sish_forward_spec(Some("mysub-42"), 8080);
+        assert_eq!(spec, "mysub-42:80:127.0.0.1:8080");
+        assert!(spec.contains(":80:127.0.0.1:"));
+        assert_ne!(spec, "ssh");
+        let needle = format!("-R{spec}");
         let identity = ProcessIdentity::CmdlineContains {
             unix_needle: needle.clone(),
             windows_image: None,
         };
-        let forward_arg = format!("-R{needle}");
+        let forward_arg = needle.clone();
         let mut matching = spawn_sish_decoy(&["ssh", &forward_arg, "sish.example.com"], &needle);
         assert!(pid_matches_identity(matching.pid(), &identity));
         terminate_orphan_with(matching.pid(), &identity).await;
@@ -1190,5 +1515,54 @@ mod sish_identity_tests {
             "the unrelated ssh session must survive the identity-gated signal"
         );
         assert!(process_exists(foreign.pid()));
+    }
+
+    #[tokio::test]
+    async fn sish_identity_rejects_a_forward_spec_that_only_contains_ours_as_a_substring() {
+        let svc = sish_service("a", 80);
+        let identity = svc.process_identity_for_dir(std::path::Path::new("/tmp/state"));
+        match &identity {
+            ProcessIdentity::CmdlineContains { unix_needle, .. } => {
+                assert_eq!(unix_needle, "-Ra:80:127.0.0.1:80");
+            }
+            other => panic!("expected cmdline identity, got {other:?}"),
+        }
+        let mut matching = spawn_sish_decoy(
+            &["ssh", "-Ra:80:127.0.0.1:80", "sish.example.com"],
+            "-Ra:80:127.0.0.1:80",
+        );
+        assert!(pid_matches_identity(matching.pid(), &identity));
+        terminate_orphan_with(matching.pid(), &identity).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matching
+            .child
+            .try_wait()
+            .expect("try_wait matching decoy")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching decoy did not die within the bound"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut beta = spawn_sish_decoy(
+            &["ssh", "-Rbeta:80:127.0.0.1:8080", "sish.example.com"],
+            "-Rbeta:80:127.0.0.1:8080",
+        );
+        assert!(
+            !pid_matches_identity(beta.pid(), &identity),
+            "a forward spec containing ours as a substring must not match our sish identity"
+        );
+        terminate_orphan_with(beta.pid(), &identity).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            beta.child
+                .try_wait()
+                .expect("try_wait beta decoy")
+                .is_none(),
+            "the beta forward session must survive our identity-gated signal"
+        );
+        assert!(process_exists(beta.pid()));
     }
 }

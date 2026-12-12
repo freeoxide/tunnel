@@ -220,7 +220,10 @@ impl Service {
                 crate::proc::ProcessIdentity::Image("cloudflared")
             }
             TunnelBackendKind::Sish => crate::proc::ProcessIdentity::CmdlineContains {
-                unix_needle: sish_forward_spec(self.subdomain.as_deref(), self.port),
+                unix_needle: format!(
+                    "-R{}",
+                    sish_forward_spec(self.subdomain.as_deref(), self.port)
+                ),
                 windows_image: None,
             },
             TunnelBackendKind::Frp => crate::proc::ProcessIdentity::CmdlineContains {
@@ -611,6 +614,7 @@ mod tests {
         match s.process_identity(&state) {
             crate::proc::ProcessIdentity::CmdlineContains { unix_needle, .. } => {
                 assert_ne!(unix_needle, "ssh");
+                assert_eq!(unix_needle, "-Rapi:80:127.0.0.1:3000");
                 assert!(unix_needle.contains("api"));
                 assert!(unix_needle.contains("3000"), "{unix_needle}");
             }

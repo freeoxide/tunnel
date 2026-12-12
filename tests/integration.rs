@@ -701,6 +701,129 @@ fn proxy_fixture_renders_in_ls_and_detail() {
     );
 }
 
+struct ProcOrphanTunnelDecoy {
+    child: std::process::Child,
+}
+
+impl ProcOrphanTunnelDecoy {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for ProcOrphanTunnelDecoy {
+    fn drop(&mut self) {
+        let pgid = self.child.id();
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -9 -{pgid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.wait();
+    }
+}
+
+fn proc_orphan_spawn_tunnel_decoy() -> ProcOrphanTunnelDecoy {
+    use std::os::unix::process::CommandExt;
+    let child = Command::new("sh")
+        .arg0("cloudflared")
+        .arg("-c")
+        .arg("trap '' TERM; while :; do sleep 30; done")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawning orphan tunnel decoy");
+    let decoy = ProcOrphanTunnelDecoy { child };
+    wait_for_cmdline_token(decoy.pid(), "while :; do sleep 30; done");
+    decoy
+}
+
+fn proc_orphan_registry_json(tunnel_pid: u32) -> String {
+    format!(
+        r#"{{
+  "next_id": 2,
+  "services": [
+    {{
+      "id": 1,
+      "name": "orphan-svc",
+      "kind": "proxy",
+      "dir": null,
+      "port": 3000,
+      "local_url": "http://127.0.0.1:3000",
+      "public_url": "https://x.trycloudflare.com",
+      "worker_pid": 4000000,
+      "tunnel_pid": {tunnel_pid},
+      "created_at": "2026-07-21T00:00:00Z",
+      "state_dir": "/tmp/orphan-svc-state",
+      "foreground": false
+    }}
+  ]
+}}"#
+    )
+}
+
+#[test]
+fn sanitize_kills_a_live_tunnel_orphan_of_a_dead_worker() {
+    let dir = TempDir::new().unwrap();
+    let mut decoy = proc_orphan_spawn_tunnel_decoy();
+    let reg = seed_registry(dir.path(), &proc_orphan_registry_json(decoy.pid()));
+
+    let (ok, out) = run_ft(dir.path(), &["sanitize"]);
+    let reaped = wait_for_decoy_exit(&mut decoy.child);
+
+    assert!(
+        ok,
+        "`ft sanitize` on a dead worker with a live tunnel failed: {out}"
+    );
+    assert!(
+        out.contains("Sanitized 1 service(s)") && out.contains("orphan-svc"),
+        "expected sanitize to report the orphaned entry, got: {out}"
+    );
+    assert!(
+        reaped,
+        "sanitize must kill the live tunnel orphan (pid {})",
+        decoy.pid()
+    );
+    let after = fs::read_to_string(&reg).unwrap();
+    assert!(
+        !after.contains("orphan-svc"),
+        "sanitize should have removed the orphaned entry, registry: {after}"
+    );
+}
+
+#[test]
+fn kill_kills_a_live_tunnel_orphan_of_a_dead_worker() {
+    let dir = TempDir::new().unwrap();
+    let mut decoy = proc_orphan_spawn_tunnel_decoy();
+    let reg = seed_registry(dir.path(), &proc_orphan_registry_json(decoy.pid()));
+
+    let (ok, out) = run_ft(dir.path(), &["kill", "orphan-svc"]);
+    let reaped = wait_for_decoy_exit(&mut decoy.child);
+
+    assert!(
+        ok,
+        "`ft kill` on a dead worker with a live tunnel failed: {out}"
+    );
+    assert!(
+        out.contains("Removed stale service orphan-svc."),
+        "expected the stale-removal message, got: {out}"
+    );
+    assert!(
+        reaped,
+        "kill must kill the live tunnel orphan (pid {})",
+        decoy.pid()
+    );
+    let after = fs::read_to_string(&reg).unwrap();
+    assert!(
+        !after.contains("orphan-svc"),
+        "kill should have removed the orphaned entry, registry: {after}"
+    );
+}
+
 #[test]
 fn kill_removes_a_stale_proxy_entry_like_a_static_one() {
     let dir = TempDir::new().unwrap();
