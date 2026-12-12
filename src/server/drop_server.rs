@@ -229,6 +229,15 @@ impl DropStore {
 
     fn temp_path(&self, name: &str) -> PathBuf {
         let n = self.temp_counter.fetch_add(1, Ordering::Relaxed);
+        self.temp_path_for(name, n)
+    }
+
+    #[cfg(test)]
+    fn peek_temp_path(&self, name: &str) -> PathBuf {
+        self.temp_path_for(name, self.temp_counter.load(Ordering::Relaxed))
+    }
+
+    fn temp_path_for(&self, name: &str, n: u64) -> PathBuf {
         let mixed = n ^ u64::from(std::process::id()).wrapping_mul(0x2545_F491_4F6C_DD1D);
         self.root.join(format!(".{name}.part-{:08x}", mixed as u32))
     }
@@ -704,6 +713,23 @@ mod tests {
         let token = "ab/cd+ef=123456";
         let store = DropStore::open(tmp.path(), token.to_string(), 1024, MAX_TOTAL_STORE)
             .expect("open store");
+        let temp = store.peek_temp_path("payload.txt");
+        let temp_name = temp
+            .file_name()
+            .expect("file name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            temp_name.starts_with('.'),
+            "temp must be a dotfile: {temp_name}"
+        );
+        let suffix = temp_name.rsplit('-').next().expect("part suffix");
+        assert_eq!(suffix.len(), 8, "suffix stays eight chars: {temp_name}");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "suffix must carry no token bytes: {temp_name}"
+        );
+
         let resp = router(store.clone())
             .oneshot(req(
                 "POST",
@@ -718,41 +744,23 @@ mod tests {
             std::fs::read(store.root.join("payload.txt")).expect("read back"),
             b"payload".to_vec()
         );
+        assert!(
+            !temp.exists(),
+            "the upload's temp must be consumed: {}",
+            temp.display()
+        );
 
-        let mut names: Vec<String> = Vec::new();
-        for entry in std::fs::read_dir(&store.root).expect("read dir") {
-            let name = entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            assert!(!name.contains(token), "token leaked into {name}");
-            assert!(!name.contains("ab/cd+ef"), "token tag leaked into {name}");
-            names.push(name);
-        }
+        let names: Vec<String> = std::fs::read_dir(&store.root)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
         assert_eq!(names, ["payload.txt"]);
-
-        let temp_name = store
-            .temp_path("payload.txt")
-            .file_name()
-            .expect("file name")
-            .to_string_lossy()
-            .into_owned();
-        assert!(
-            temp_name.starts_with('.'),
-            "temp must be a dotfile: {temp_name}"
-        );
-        assert!(!temp_name.contains(token), "token leaked into {temp_name}");
-        assert!(
-            !temp_name.contains("ab/cd+ef"),
-            "token tag leaked into {temp_name}"
-        );
-        let suffix = temp_name.rsplit('-').next().expect("part suffix");
-        assert_eq!(suffix.len(), 8, "suffix stays eight chars: {temp_name}");
-        assert!(
-            suffix.chars().all(|c| c.is_ascii_hexdigit()),
-            "suffix must carry no token bytes: {temp_name}"
-        );
     }
 
     #[tokio::test]
@@ -799,27 +807,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = DropStore::open(tmp.path(), "tok".to_string(), 1024, MAX_TOTAL_STORE)
             .expect("open store");
-        let resp = router(store.clone())
-            .oneshot(req(
-                "POST",
-                "/data.bin",
-                &[("authorization", "Bearer tok")],
-                b"x",
-            ))
-            .await
-            .expect("oneshot");
-        assert_eq!(resp.status(), StatusCode::CREATED);
-
-        for entry in std::fs::read_dir(&store.root).expect("read dir") {
-            let name = entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            assert!(!name.contains("tok"), "short token leaked into {name}");
-        }
-        let temp_name = store
-            .temp_path("data.bin")
+        let temp = store.peek_temp_path("data.bin");
+        let temp_name = temp
             .file_name()
             .expect("file name")
             .to_string_lossy()
@@ -832,6 +821,27 @@ mod tests {
             !temp_name.contains("tok"),
             "short token leaked into {temp_name}"
         );
+
+        let resp = router(store.clone())
+            .oneshot(req(
+                "POST",
+                "/data.bin",
+                &[("authorization", "Bearer tok")],
+                b"x",
+            ))
+            .await
+            .expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(!temp.exists(), "publish must consume the temp file");
+
+        for entry in std::fs::read_dir(&store.root).expect("read dir") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.contains("tok"), "short token leaked into {name}");
+        }
     }
 
     #[test]
@@ -1137,8 +1147,8 @@ mod tests {
             .oneshot(req("POST", "/x.txt?token=tok-abc123", &[], b"first"))
             .await
             .expect("first upload");
-        std::fs::hard_link(store.root.join("x.txt"), store.temp_path("x.txt"))
-            .expect("forge stale temp link");
+        let stale = store.peek_temp_path("x.txt");
+        std::fs::hard_link(store.root.join("x.txt"), &stale).expect("forge stale temp link");
 
         let resp = app
             .clone()
@@ -1152,7 +1162,7 @@ mod tests {
             "the 409 must not have written through the stale temp link"
         );
         assert!(
-            !store.temp_path("x.txt").exists(),
+            !stale.exists(),
             "the stale temp must be gone after the publish attempt"
         );
 
@@ -1200,6 +1210,7 @@ mod tests {
             .await
             .expect("a uploads");
         assert_eq!(resp.status(), StatusCode::CREATED);
+        let b_temp = b.peek_temp_path("shared.txt");
         let resp = router(b.clone())
             .oneshot(req("POST", "/shared.txt?token=token-bbbb", &[], b"from-b"))
             .await
@@ -1211,7 +1222,7 @@ mod tests {
             "origin A's file must survive origin B's conflicting upload"
         );
         assert!(
-            !b.temp_path("shared.txt").exists(),
+            !b_temp.exists(),
             "a conflicted upload must not leave a temp file"
         );
         let resp = router(b)
@@ -1271,6 +1282,7 @@ mod tests {
         let token = "鍵🔑日本語";
         let store = DropStore::open(tmp.path(), token.to_string(), 1024, MAX_TOTAL_STORE)
             .expect("open store");
+        let temp = store.peek_temp_path("upload.bin");
         let resp = router(store.clone())
             .oneshot(req(
                 "POST",
@@ -1289,7 +1301,6 @@ mod tests {
             std::fs::read(store.root.join("upload.bin")).expect("read back"),
             b"multibyte".to_vec()
         );
-        let temp = store.temp_path("upload.bin");
         let file_name = temp
             .file_name()
             .expect("file name")

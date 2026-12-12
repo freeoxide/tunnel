@@ -90,9 +90,6 @@ async fn serve_or_list(State(root): State<PathBuf>, request: Request, next: Next
         // Undecodable paths are confine's to refuse; let ServeDir decide.
         Err(_) => return next.run(request).await,
     };
-    if decoded_path_is_refused(&decoded) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let candidate = candidate_path(&root, &decoded);
     let plain_file = request
         .extensions()
@@ -384,6 +381,11 @@ fn escapes_root(path: &Path, root: &Path) -> bool {
     }
 }
 
+fn resolve_regular_file_under(path: &Path, root: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    (resolved.starts_with(root) && resolved.is_file()).then_some(resolved)
+}
+
 async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next) -> Response {
     let method = request.method().clone();
     let raw = request.uri().path().to_owned();
@@ -408,14 +410,7 @@ async fn spa_fallback(State(root): State<PathBuf>, request: Request, next: Next)
         if std::fs::symlink_metadata(&candidate).is_ok() {
             return None;
         }
-        let index = root.join("index.html");
-        if escapes_root(&index, &root) {
-            return None;
-        }
-        let resolved = std::fs::canonicalize(&index).ok()?;
-        if !resolved.is_file() {
-            return None;
-        }
+        let resolved = resolve_regular_file_under(&root.join("index.html"), &root)?;
         std::fs::read(resolved).ok()
     })
     .await
