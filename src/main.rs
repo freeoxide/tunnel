@@ -1,6 +1,8 @@
+mod backend;
 mod cli;
 mod cloudflared;
 mod cmd;
+mod config;
 mod error;
 mod fsutil;
 mod model;

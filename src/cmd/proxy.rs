@@ -1,14 +1,20 @@
 use anyhow::ensure;
 
 use super::start;
-use crate::cloudflared;
+use crate::cli::BackendArgs;
 use crate::cmd::doctor;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::ServiceKind;
 use crate::spawn;
 use crate::state::StateDir;
 
-pub async fn run(port: u16, name: Option<String>, foreground: bool) -> Result<()> {
+pub async fn run(
+    port: u16,
+    name: Option<String>,
+    foreground: bool,
+    backend_args: BackendArgs,
+) -> Result<()> {
     // CLI-level convenience ONLY — the worker never probes (cloudflared
     // connects lazily); hard error in both modes, no opt-out by design.
     ensure!(
@@ -18,16 +24,18 @@ pub async fn run(port: u16, name: Option<String>, foreground: bool) -> Result<()
     );
 
     if foreground {
-        start::run_foreground(None, name, Some(port)).await
+        start::run_foreground(None, name, Some(port), backend_args).await
     } else {
-        run_background(port, name).await
+        run_background(port, name, backend_args).await
     }
 }
 
-async fn run_background(port: u16, name: Option<String>) -> Result<()> {
+async fn run_background(port: u16, name: Option<String>, backend_args: BackendArgs) -> Result<()> {
     let state = StateDir::new()?;
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("proxy-{port}"));
+    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
 
     state.ensure()?;
 
@@ -41,6 +49,8 @@ async fn run_background(port: u16, name: Option<String>) -> Result<()> {
         0,
         false,
         Default::default(),
+        &backend_args,
+        &config,
     )?;
 
     let worker_pid = match spawn::spawn_worker(id, &name, None, port) {

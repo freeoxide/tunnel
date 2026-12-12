@@ -1,13 +1,16 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+use crate::backend::{DrainSink, TunnelSpec};
+#[cfg(test)]
 use crate::cloudflared;
 use crate::cmd::start::{SERVER_SHUTDOWN_TIMEOUT, is_sensitive_dir, resolve_dir};
 use crate::error::Result;
@@ -69,6 +72,16 @@ pub async fn run(
     let Some(entry) = Registry::load(&state)?.find(&id.to_string()).cloned() else {
         fail_cleanup(&state, id, None, None).await;
         anyhow::bail!("registry entry for service id={id} vanished before start");
+    };
+    let resolved = match crate::config::Config::load_default()
+        .and_then(|cfg| crate::backend::resolve_from_service(&entry, &cfg))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(%e, "backend resolution failed");
+            fail_cleanup(&state, id, None, None).await;
+            return Err(e);
+        }
     };
     let kind = entry.kind;
     let static_flags = entry.static_flags;
@@ -200,8 +213,8 @@ pub async fn run(
         ServiceKind::Proxy | ServiceKind::Run => no_server(),
     };
 
-    if let Err(e) = cloudflared::ensure_installed() {
-        tracing::error!(%e, "cloudflared unavailable");
+    if let Err(e) = resolved.ensure_installed() {
+        tracing::error!(%e, "tunnel backend unavailable");
         fail_cleanup(
             &state,
             id,
@@ -303,66 +316,35 @@ pub async fn run(
         )
     };
 
-    let mut child = match cloudflared::spawn(port) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!(%e, "failed to spawn cloudflared");
-            fail_cleanup(
-                &state,
-                id,
-                Some((command_pid, &mut command_monitor)),
-                Some((kind, shutdown_tx, &mut server_handle)),
-            )
-            .await;
-            return Err(e);
-        }
-    };
-    let tunnel_pid = child.id();
-    tracing::info!(?tunnel_pid, "cloudflared tunnel spawned");
-
-    let url_found = Arc::new(AtomicBool::new(false));
-    let log_writer = match crate::fsutil::open_private_append_async(&tunnel_log).await {
-        Ok(f) => Arc::new(Mutex::new(f)),
-        Err(e) => {
-            // cloudflared is ALREADY live, so a bare `?` would orphan it: on
-            // macOS neither PDEATHSIG nor the Job Object reaps it, and with
-            // no URL published, prune can never find the orphaned tunnel.
-            tracing::error!(%e, "failed to open the tunnel log");
-            cloudflared::shutdown(tunnel_pid, &mut child).await;
-            fail_cleanup(
-                &state,
-                id,
-                Some((command_pid, &mut command_monitor)),
-                Some((kind, shutdown_tx, &mut server_handle)),
-            )
-            .await;
-            return Err(e).with_context(|| format!("opening tunnel log {}", tunnel_log.display()));
-        }
-    };
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let ctx = ReaderCtx {
-        id,
+    let spec = TunnelSpec {
+        service_id: id,
         name: name.clone(),
-        state: state.clone(),
-        tunnel_pid,
-        url_found: url_found.clone(),
-        log_writer: log_writer.clone(),
+        local_port: port,
+        service_dir: state.service_dir(&name),
+        tunnel_log: tunnel_log.clone(),
     };
-
-    if let Some(out) = stdout {
-        reader_tasks.push(tokio::spawn(pipe_stream(BufReader::new(out), ctx.clone())));
-    }
-    if let Some(err) = stderr {
-        reader_tasks.push(tokio::spawn(pipe_stream(BufReader::new(err), ctx.clone())));
-    }
+    let mut session =
+        match crate::backend::spawn_and_drain(&state, &resolved, &spec, DrainSink::LogOnly).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(%e, "failed to spawn tunnel");
+                fail_cleanup(
+                    &state,
+                    id,
+                    Some((command_pid, &mut command_monitor)),
+                    Some((kind, shutdown_tx, &mut server_handle)),
+                )
+                .await;
+                return Err(e);
+            }
+        };
+    let tunnel_pid = session.tunnel_pid;
+    tracing::info!(?tunnel_pid, "cloudflared tunnel spawned");
 
     #[cfg(unix)]
     {
         let exit_reason = tokio::select! {
-            status = child.wait() => {
+            status = session.child.wait() => {
                 match status {
                     Ok(s) => tracing::info!(?s, "cloudflared exited"),
                     Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -390,12 +372,12 @@ pub async fn run(
                 ReaderExit::Signal
             }
         };
-        teardown_on_exit(exit_reason, tunnel_pid, &mut child).await;
+        session.shutdown(teardown_should_signal(&exit_reason)).await;
     }
     #[cfg(not(unix))]
     {
         let exit_reason = tokio::select! {
-            status = child.wait() => {
+            status = session.child.wait() => {
                 match status {
                     Ok(s) => tracing::info!(?s, "cloudflared exited"),
                     Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -419,7 +401,7 @@ pub async fn run(
                 ReaderExit::Signal
             }
         };
-        teardown_on_exit(exit_reason, tunnel_pid, &mut child).await;
+        session.shutdown(teardown_should_signal(&exit_reason)).await;
     }
 
     // The command child must NEVER outlive the worker's tunnel ownership —
@@ -585,6 +567,7 @@ async fn await_entry(state: &StateDir, id: u64, deadline: std::time::Instant) ->
     Ok(false)
 }
 
+#[cfg(test)]
 async fn teardown_on_exit(
     exit_reason: ReaderExit,
     tunnel_pid: Option<u32>,
@@ -596,7 +579,9 @@ async fn teardown_on_exit(
     cloudflared::shutdown(tunnel_pid, child).await;
 }
 
+#[cfg(test)]
 #[derive(Clone)]
+#[allow(dead_code)]
 struct ReaderCtx {
     id: u64,
     name: String,
@@ -604,40 +589,6 @@ struct ReaderCtx {
     tunnel_pid: Option<u32>,
     url_found: Arc<AtomicBool>,
     log_writer: Arc<Mutex<tokio::fs::File>>,
-}
-
-async fn pipe_stream<R>(reader: BufReader<R>, ctx: ReaderCtx)
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut lines = reader.lines();
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                let mut buf = line.as_bytes().to_vec();
-                buf.push(b'\n');
-                {
-                    let mut f = ctx.log_writer.lock().await;
-                    let _ = f.write_all(&buf).await;
-                }
-
-                if !ctx.url_found.load(Ordering::Acquire)
-                    && let Some(url) = cloudflared::extract_url(&line)
-                    && !ctx.url_found.swap(true, Ordering::AcqRel)
-                {
-                    tracing::info!(%url, "discovered tunnel URL");
-                    if let Err(e) = publish_url(&ctx, url) {
-                        tracing::error!(%e, "failed to record tunnel URL");
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!(%e, "error reading cloudflared output stream");
-                break;
-            }
-        }
-    }
 }
 
 async fn pipe_command_stream<R>(reader: BufReader<R>, log_writer: Arc<Mutex<tokio::fs::File>>)
@@ -662,20 +613,9 @@ where
     }
 }
 
+#[cfg(test)]
 fn publish_url(ctx: &ReaderCtx, url: String) -> Result<()> {
-    let id = ctx.id;
-    let name = &ctx.name;
-    let tunnel_pid = ctx.tunnel_pid;
-    Registry::update(&ctx.state, move |reg| {
-        if let Some(svc) = reg.find_mut(&id.to_string()) {
-            svc.public_url = Some(url);
-            if svc.tunnel_pid.is_none() {
-                svc.tunnel_pid = tunnel_pid;
-            }
-        } else {
-            tracing::warn!("service id={id} ({name}) vanished before URL could be recorded");
-        }
-    })
+    crate::backend::publish_url(&ctx.state, ctx.id, &ctx.name, url, ctx.tunnel_pid)
 }
 
 fn init_tracing(worker_log: &Path, server_log: Option<&Path>) {
@@ -732,6 +672,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

@@ -1,7 +1,38 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+
+use crate::model::TunnelBackendKind;
+
+/// Backend selection shared by the start-family commands.
+#[derive(Debug, Clone, Default, Args)]
+pub struct BackendArgs {
+    /// Tunnel backend to use (default: the config default, else cloudflare-quick).
+    #[arg(long, value_name = "BACKEND")]
+    pub backend: Option<TunnelBackendKind>,
+
+    /// Config profile to resolve for the selected backend.
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Public hostname for backends that claim one.
+    #[arg(long)]
+    pub hostname: Option<String>,
+
+    /// Subdomain label for backends that allocate one.
+    #[arg(long)]
+    pub subdomain: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TunnelCommand {
+    /// Delete the remote tunnel backing a Cloudflare named service.
+    Delete {
+        /// Service target: numeric ID or name.
+        target: String,
+    },
+}
 
 /// Freeoxide Tunnel — expose local and static services through temporary tunnels.
 #[derive(Debug, Parser)]
@@ -55,6 +86,9 @@ pub struct Cli {
     /// by you, shown by `ft detail`; also read from `FT_TOKEN` (argv wins; no `ps`).
     #[arg(long, value_name = "SECRET", env = "FT_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+
+    #[command(flatten)]
+    pub backend: BackendArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +152,9 @@ pub enum Command {
         /// Run in the foreground instead of spawning a detached worker.
         #[arg(long, short)]
         foreground: bool,
+
+        #[command(flatten)]
+        backend: BackendArgs,
     },
 
     /// Run a command (e.g. a dev server) and expose it through a tunnel: spawn it,
@@ -141,6 +178,9 @@ pub enum Command {
         /// The command to run, after `--` (e.g.
         /// `ft run --port 3000 -- npm start`). Everything after `--` is the
         /// command and its arguments, verbatim.
+        #[command(flatten)]
+        backend: BackendArgs,
+
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<OsString>,
     },
@@ -166,6 +206,9 @@ pub enum Command {
         /// records are dropped on every append so the store stays bounded.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=1000))]
         keep: Option<u16>,
+
+        #[command(flatten)]
+        backend: BackendArgs,
     },
 
     /// Run an upload receiver ("drop bucket") into `DIR`: POST/PUT a RAW body named
@@ -206,6 +249,15 @@ pub enum Command {
             value_parser = clap::value_parser!(u64).range(1..=crate::server::drop_server::MAX_TOTAL_STORE)
         )]
         max_size: Option<u64>,
+
+        #[command(flatten)]
+        backend: BackendArgs,
+    },
+
+    /// Manage remote tunnels backing named services.
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommand,
     },
 
     /// Remove every dangling service — stale entries AND live tunnels whose
@@ -273,6 +325,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
             }) => {
                 assert_eq!(port, 3000);
                 assert_eq!(name, None);
@@ -291,6 +344,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
             }) => {
                 assert_eq!(port, 3000);
                 assert_eq!(name.as_deref(), Some("api"));
@@ -360,6 +414,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 command,
             }) => {
                 assert_eq!(port, 3000);
@@ -395,6 +450,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 command,
             }) => {
                 assert_eq!(port, 5173);
@@ -502,6 +558,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 keep,
             }) => {
                 assert_eq!(port, None);
@@ -531,6 +588,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 keep,
             }) => {
                 assert_eq!(port, Some(9000));
@@ -607,6 +665,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 token,
                 max_size,
             }) => {
@@ -643,6 +702,7 @@ mod tests {
                 port,
                 name,
                 foreground,
+                backend: _,
                 token,
                 max_size,
             }) => {
@@ -761,5 +821,97 @@ mod tests {
                 args.join(" ")
             );
         }
+    }
+    #[test]
+    fn backend_flags_parse_on_proxy_and_implicit_start() {
+        let cli = parse(&[
+            "proxy",
+            "3000",
+            "--backend",
+            "sish",
+            "--profile",
+            "home",
+            "--subdomain",
+            "api",
+        ])
+        .expect("proxy backend flags must parse");
+        match cli.command {
+            Some(Command::Proxy { backend, .. }) => {
+                assert_eq!(backend.backend, Some(crate::model::TunnelBackendKind::Sish));
+                assert_eq!(backend.profile.as_deref(), Some("home"));
+                assert_eq!(backend.subdomain.as_deref(), Some("api"));
+                assert_eq!(backend.hostname, None);
+            }
+            other => panic!("expected Proxy, got {other:?}"),
+        }
+        let cli = parse(&[
+            "--backend",
+            "frp",
+            "--profile",
+            "frd",
+            "--hostname",
+            "go.example.com",
+            "./site",
+        ])
+        .expect("top-level backend flags must parse");
+        assert!(cli.command.is_none());
+        assert_eq!(
+            cli.backend.backend,
+            Some(crate::model::TunnelBackendKind::Frp)
+        );
+        assert_eq!(cli.backend.hostname.as_deref(), Some("go.example.com"));
+    }
+
+    #[test]
+    fn backend_flags_parse_on_run_hook_and_drop() {
+        let cli = parse(&[
+            "run",
+            "--port",
+            "3000",
+            "--backend",
+            "cloudflare-named",
+            "--profile",
+            "work",
+            "--",
+            "npm",
+            "start",
+        ])
+        .expect("run backend flags must parse");
+        assert!(
+            matches!(cli.command, Some(Command::Run { backend, .. }) if backend.profile.as_deref() == Some("work"))
+        );
+        let cli = parse(&["hook", "--backend", "sish", "--profile", "home"])
+            .expect("hook backend flags must parse");
+        assert!(
+            matches!(cli.command, Some(Command::Hook { backend, .. }) if backend.backend == Some(crate::model::TunnelBackendKind::Sish))
+        );
+        let cli = parse(&[
+            "drop",
+            "inbox",
+            "--backend",
+            "frp",
+            "--hostname",
+            "go.example.com",
+        ])
+        .expect("drop backend flags must parse");
+        assert!(
+            matches!(cli.command, Some(Command::Drop { backend, .. }) if backend.hostname.as_deref() == Some("go.example.com"))
+        );
+    }
+
+    #[test]
+    fn tunnel_delete_parses() {
+        let cli = parse(&["tunnel", "delete", "my-svc"]).expect("tunnel delete must parse");
+        match cli.command {
+            Some(Command::Tunnel {
+                action: super::TunnelCommand::Delete { target },
+            }) => assert_eq!(target, "my-svc"),
+            other => panic!("expected Tunnel Delete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_backend_value_is_rejected() {
+        assert!(parse(&["proxy", "3000", "--backend", "bogus"]).is_err());
     }
 }

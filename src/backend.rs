@@ -1,0 +1,803 @@
+use crate::cli::BackendArgs;
+use crate::cloudflared;
+use crate::config::{
+    Config, FrpMode, ProfileConfig, is_valid_dns_label, is_valid_hostname, sanitize_subdomain_label,
+};
+use crate::error::Result;
+use crate::model::{Registry, Service, TunnelBackendKind};
+use crate::state::StateDir;
+use anyhow::{Context, bail, ensure};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::sync::Mutex;
+
+/// Identity and paths for one tunnel spawn, independent of the backend.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct TunnelSpec {
+    pub service_id: u64,
+    pub name: String,
+    pub local_port: u16,
+    pub service_dir: PathBuf,
+    pub tunnel_log: PathBuf,
+}
+
+/// Cloudflare named tunnel resolved from its profile.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ResolvedCloudflareNamed {
+    pub profile: String,
+    pub account_id: String,
+    pub zone_id: String,
+    pub hostname: String,
+    pub allowed_hostnames: Vec<String>,
+    pub api_token_env: String,
+    pub api_base_url: Option<String>,
+    pub cf_tunnel_id: Option<String>,
+}
+
+/// Sish tunnel resolved from its profile.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ResolvedSish {
+    pub profile: String,
+    pub host: String,
+    pub ssh_port: Option<u16>,
+    pub user: Option<String>,
+    pub identity_file: Option<String>,
+    pub domain: String,
+    pub allowed_hostnames: Vec<String>,
+    pub subdomain: Option<String>,
+    pub hostname: Option<String>,
+}
+
+/// Frp tunnel resolved from its profile.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ResolvedFrp {
+    pub profile: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub mode: FrpMode,
+    pub subdomain_host: Option<String>,
+    pub hostname: Option<String>,
+    pub allowed_hostnames: Vec<String>,
+    pub token_env: Option<String>,
+    pub tls_enable: Option<bool>,
+    pub scheme: Option<String>,
+    pub subdomain: Option<String>,
+}
+
+/// A backend with its operator configuration fully resolved.
+#[derive(Debug, Clone)]
+pub enum ResolvedBackend {
+    CloudflareQuick,
+    CloudflareNamed(ResolvedCloudflareNamed),
+    Sish(ResolvedSish),
+    Frp(ResolvedFrp),
+}
+
+impl ResolvedBackend {
+    pub fn kind(&self) -> TunnelBackendKind {
+        match self {
+            ResolvedBackend::CloudflareQuick => TunnelBackendKind::CloudflareQuick,
+            ResolvedBackend::CloudflareNamed(_) => TunnelBackendKind::CloudflareNamed,
+            ResolvedBackend::Sish(_) => TunnelBackendKind::Sish,
+            ResolvedBackend::Frp(_) => TunnelBackendKind::Frp,
+        }
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        match self {
+            ResolvedBackend::CloudflareQuick => None,
+            ResolvedBackend::CloudflareNamed(p) => Some(&p.profile),
+            ResolvedBackend::Sish(p) => Some(&p.profile),
+            ResolvedBackend::Frp(p) => Some(&p.profile),
+        }
+    }
+
+    pub fn hostname(&self) -> Option<&str> {
+        match self {
+            ResolvedBackend::CloudflareQuick => None,
+            ResolvedBackend::CloudflareNamed(p) => Some(&p.hostname),
+            ResolvedBackend::Sish(p) => p.hostname.as_deref(),
+            ResolvedBackend::Frp(p) => p.hostname.as_deref(),
+        }
+    }
+
+    pub fn subdomain(&self) -> Option<&str> {
+        match self {
+            ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => None,
+            ResolvedBackend::Sish(p) => p.subdomain.as_deref(),
+            ResolvedBackend::Frp(p) => p.subdomain.as_deref(),
+        }
+    }
+
+    pub fn ensure_installed(&self) -> Result<PathBuf> {
+        match self {
+            ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => {
+                cloudflared::ensure_installed()
+            }
+            ResolvedBackend::Sish(_) => match toride_runner::discovery::find_binary("ssh") {
+                Ok(path) => Ok(path),
+                Err(_) => {
+                    bail!("ssh was not found on PATH; install OpenSSH to use the sish backend")
+                }
+            },
+            ResolvedBackend::Frp(_) => match toride_runner::discovery::find_binary("frpc") {
+                Ok(path) => Ok(path),
+                Err(_) => bail!("frpc was not found on PATH; install frp to use the frp backend"),
+            },
+        }
+    }
+
+    pub fn observe_line(&self, line: &str) -> LineVerdict {
+        match self {
+            ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => {
+                match cloudflared::extract_url(line) {
+                    Some(url) => LineVerdict::Ready(url),
+                    None => LineVerdict::Ignore,
+                }
+            }
+            ResolvedBackend::Sish(_) | ResolvedBackend::Frp(_) => LineVerdict::Ignore,
+        }
+    }
+
+    pub fn public_url(&self) -> Option<String> {
+        match self {
+            ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => None,
+            ResolvedBackend::Sish(p) => p.hostname.as_ref().map(|h| format!("https://{h}")),
+            ResolvedBackend::Frp(p) => p
+                .hostname
+                .as_ref()
+                .map(|h| format!("{}://{h}", p.scheme.as_deref().unwrap_or("https"))),
+        }
+    }
+
+    pub fn spawn(&self, spec: &TunnelSpec) -> Result<PreparedTunnel> {
+        match self {
+            ResolvedBackend::CloudflareQuick => {
+                let child = cloudflared::spawn(spec.local_port)?;
+                Ok(PreparedTunnel {
+                    child,
+                    ready_url: None,
+                    pidfile: None,
+                    cleanup_paths: Vec::new(),
+                })
+            }
+            other => bail!("backend '{}' is not yet implemented", other.kind().as_str()),
+        }
+    }
+}
+
+/// Per-line verdict from a backend's output stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineVerdict {
+    Ignore,
+    Ready(String),
+}
+
+/// Where a tunnel stream's lines go besides the tunnel log.
+#[derive(Debug, Clone)]
+pub enum DrainSink {
+    LogOnly,
+    LogAndPrint { name: String, local_port: u16 },
+}
+
+/// A spawned tunnel child plus its readiness and cleanup state.
+pub struct PreparedTunnel {
+    pub child: Child,
+    pub ready_url: Option<String>,
+    pub pidfile: Option<PathBuf>,
+    pub cleanup_paths: Vec<PathBuf>,
+}
+
+/// A live tunnel: the child plus every task draining or watching it.
+pub struct TunnelSession {
+    pub child: Child,
+    pub tunnel_pid: Option<u32>,
+    #[allow(dead_code)]
+    pub ready_url: Option<String>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    cleanup_paths: Vec<PathBuf>,
+}
+
+impl TunnelSession {
+    pub async fn shutdown(&mut self, signal_child: bool) {
+        if signal_child {
+            cloudflared::shutdown(self.tunnel_pid, &mut self.child).await;
+        }
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        for path in self.cleanup_paths.drain(..) {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+fn parse_backend_kind(value: &str) -> Result<TunnelBackendKind> {
+    match value {
+        "cloudflare-quick" => Ok(TunnelBackendKind::CloudflareQuick),
+        "cloudflare-named" => Ok(TunnelBackendKind::CloudflareNamed),
+        "sish" => Ok(TunnelBackendKind::Sish),
+        "frp" => Ok(TunnelBackendKind::Frp),
+        other => bail!("unknown backend '{other}'"),
+    }
+}
+
+fn required_profile(args: &BackendArgs, kind: TunnelBackendKind) -> Result<&str> {
+    match args.profile.as_deref() {
+        Some(p) if !p.is_empty() => Ok(p),
+        _ => bail!("--profile is required for backend '{}'", kind.as_str()),
+    }
+}
+
+fn lookup_profile<'a>(
+    config: &'a Config,
+    name: &str,
+    kind: TunnelBackendKind,
+) -> Result<&'a ProfileConfig> {
+    let Some(found) = config.profiles.get(name) else {
+        bail!("profile '{name}' is not defined in the config file");
+    };
+    if found.kind() != kind {
+        bail!(
+            "profile '{name}' is a '{}' profile, not '{}'",
+            found.kind().as_str(),
+            kind.as_str()
+        );
+    }
+    Ok(found)
+}
+
+pub fn resolve_backend(
+    args: &BackendArgs,
+    config: &Config,
+    name: &str,
+    service_id: u64,
+) -> Result<ResolvedBackend> {
+    let kind = match &args.backend {
+        Some(k) => *k,
+        None => match &config.default_backend {
+            Some(s) => parse_backend_kind(s)?,
+            None => TunnelBackendKind::CloudflareQuick,
+        },
+    };
+    match kind {
+        TunnelBackendKind::CloudflareQuick => Ok(ResolvedBackend::CloudflareQuick),
+        TunnelBackendKind::CloudflareNamed => {
+            let profile = required_profile(args, kind)?;
+            let ProfileConfig::CloudflareNamed(p) = lookup_profile(config, profile, kind)? else {
+                bail!("profile '{profile}' is not a cloudflare-named profile");
+            };
+            let hostname = args.hostname.clone().unwrap_or_else(|| p.hostname.clone());
+            ensure!(
+                is_valid_hostname(&hostname),
+                "hostname '{hostname}' is not a valid hostname"
+            );
+            Ok(ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
+                profile: profile.to_string(),
+                account_id: p.account_id.clone(),
+                zone_id: p.zone_id.clone(),
+                hostname,
+                allowed_hostnames: p.allowed_hostnames.clone(),
+                api_token_env: p.api_token_env.clone(),
+                api_base_url: p.api_base_url.clone(),
+                cf_tunnel_id: None,
+            }))
+        }
+        TunnelBackendKind::Sish => {
+            let profile = required_profile(args, kind)?;
+            let ProfileConfig::Sish(p) = lookup_profile(config, profile, kind)? else {
+                bail!("profile '{profile}' is not a sish profile");
+            };
+            let subdomain = args
+                .subdomain
+                .clone()
+                .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
+            ensure!(
+                is_valid_dns_label(&subdomain),
+                "subdomain '{subdomain}' is not a valid DNS label"
+            );
+            let hostname = format!("{subdomain}.{}", p.domain);
+            ensure!(
+                is_valid_hostname(&hostname),
+                "hostname '{hostname}' is not a valid hostname"
+            );
+            Ok(ResolvedBackend::Sish(ResolvedSish {
+                profile: profile.to_string(),
+                host: p.host.clone(),
+                ssh_port: p.ssh_port,
+                user: p.user.clone(),
+                identity_file: p.identity_file.clone(),
+                domain: p.domain.clone(),
+                allowed_hostnames: p.allowed_hostnames.clone(),
+                subdomain: Some(subdomain),
+                hostname: Some(hostname),
+            }))
+        }
+        TunnelBackendKind::Frp => {
+            let profile = required_profile(args, kind)?;
+            let ProfileConfig::Frp(p) = lookup_profile(config, profile, kind)? else {
+                bail!("profile '{profile}' is not an frp profile");
+            };
+            let subdomain = match p.mode {
+                FrpMode::Subdomain => {
+                    let label = args
+                        .subdomain
+                        .clone()
+                        .unwrap_or_else(|| sanitize_subdomain_label(name, service_id));
+                    ensure!(
+                        is_valid_dns_label(&label),
+                        "subdomain '{label}' is not a valid DNS label"
+                    );
+                    Some(label)
+                }
+                FrpMode::CustomDomains => args.subdomain.clone(),
+            };
+            let constructed = match (&p.mode, &subdomain, &p.subdomain_host) {
+                (FrpMode::Subdomain, Some(label), Some(host)) => Some(format!("{label}.{host}")),
+                _ => None,
+            };
+            let hostname = args
+                .hostname
+                .clone()
+                .or(constructed)
+                .or_else(|| p.hostname.clone());
+            if let Some(host) = &hostname {
+                ensure!(
+                    is_valid_hostname(host),
+                    "hostname '{host}' is not a valid hostname"
+                );
+            }
+            Ok(ResolvedBackend::Frp(ResolvedFrp {
+                profile: profile.to_string(),
+                server_addr: p.server_addr.clone(),
+                server_port: p.server_port,
+                mode: p.mode,
+                subdomain_host: p.subdomain_host.clone(),
+                hostname,
+                allowed_hostnames: p.allowed_hostnames.clone(),
+                token_env: p.token_env.clone(),
+                tls_enable: p.tls_enable,
+                scheme: p.scheme.clone(),
+                subdomain,
+            }))
+        }
+    }
+}
+
+pub fn resolve_from_service(svc: &Service, config: &Config) -> Result<ResolvedBackend> {
+    let args = BackendArgs {
+        backend: Some(svc.backend),
+        profile: svc.profile.clone(),
+        hostname: svc.hostname.clone(),
+        subdomain: svc.subdomain.clone(),
+    };
+    let mut resolved = resolve_backend(&args, config, &svc.name, svc.id)?;
+    if let ResolvedBackend::CloudflareNamed(named) = &mut resolved {
+        named.cf_tunnel_id = svc.cf_tunnel_id.clone();
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn publish_url(
+    state: &StateDir,
+    id: u64,
+    name: &str,
+    url: String,
+    tunnel_pid: Option<u32>,
+) -> Result<()> {
+    Registry::update(state, move |reg| {
+        if let Some(svc) = reg.find_mut(&id.to_string()) {
+            svc.public_url = Some(url);
+            if svc.tunnel_pid.is_none() {
+                svc.tunnel_pid = tunnel_pid;
+            }
+        } else {
+            tracing::warn!("service id={id} ({name}) vanished before URL could be recorded");
+        }
+    })
+}
+
+fn announce(url: &str, sink: &DrainSink) {
+    match sink {
+        DrainSink::LogOnly => tracing::info!(%url, "discovered tunnel URL"),
+        DrainSink::LogAndPrint { name, local_port } => {
+            println!();
+            println!("Started {name}");
+            println!();
+            println!("Local:   http://127.0.0.1:{local_port}");
+            println!("Public:  {url}");
+            println!();
+        }
+    }
+}
+
+fn publish_once(
+    state: &StateDir,
+    spec: &TunnelSpec,
+    found: &Arc<AtomicBool>,
+    sink: &DrainSink,
+    url: String,
+    tunnel_pid: Option<u32>,
+) {
+    if found.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(e) = publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
+        tracing::error!(%e, "failed to record tunnel URL");
+        return;
+    }
+    announce(&url, sink);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_stream<R>(
+    reader: BufReader<R>,
+    backend: ResolvedBackend,
+    sink: DrainSink,
+    state: StateDir,
+    spec: TunnelSpec,
+    found: Arc<AtomicBool>,
+    tunnel_pid: Option<u32>,
+    log_writer: Arc<Mutex<tokio::fs::File>>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut lines = reader.lines();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if matches!(sink, DrainSink::LogAndPrint { .. }) {
+                    println!("{line}");
+                }
+                {
+                    let mut f = log_writer.lock().await;
+                    let _ = f.write_all(line.as_bytes()).await;
+                    let _ = f.write_all(b"\n").await;
+                    let _ = f.flush().await;
+                }
+                if !found.load(Ordering::Acquire)
+                    && let LineVerdict::Ready(url) = backend.observe_line(&line)
+                {
+                    publish_once(&state, &spec, &found, &sink, url, tunnel_pid);
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if matches!(sink, DrainSink::LogOnly) {
+                    tracing::warn!(%e, "error reading tunnel output stream");
+                }
+                break;
+            }
+        }
+    }
+}
+
+async fn watch_pidfile(
+    pidfile: PathBuf,
+    state: StateDir,
+    spec: TunnelSpec,
+    found: Arc<AtomicBool>,
+    sink: DrainSink,
+    ready_url: String,
+    tunnel_pid: Option<u32>,
+) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let Ok(text) = tokio::fs::read_to_string(&pidfile).await else {
+            continue;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            continue;
+        };
+        if tunnel_pid.is_none() || tunnel_pid == Some(pid) {
+            publish_once(&state, &spec, &found, &sink, ready_url, tunnel_pid);
+            break;
+        }
+    }
+}
+
+pub async fn spawn_and_drain(
+    state: &StateDir,
+    backend: &ResolvedBackend,
+    spec: &TunnelSpec,
+    sink: DrainSink,
+) -> Result<TunnelSession> {
+    let prepared = backend.spawn(spec)?;
+    let mut child = prepared.child;
+    let tunnel_pid = child.id();
+
+    let log_writer = match crate::fsutil::open_private_append_async(&spec.tunnel_log).await {
+        Ok(f) => Arc::new(Mutex::new(f)),
+        Err(e) => {
+            cloudflared::shutdown(tunnel_pid, &mut child).await;
+            return Err(e)
+                .with_context(|| format!("opening tunnel log {}", spec.tunnel_log.display()));
+        }
+    };
+
+    let found = Arc::new(AtomicBool::new(false));
+    let mut tasks = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        tasks.push(tokio::spawn(drain_stream(
+            BufReader::new(out),
+            backend.clone(),
+            sink.clone(),
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            tunnel_pid,
+            log_writer.clone(),
+        )));
+    }
+    if let Some(err) = child.stderr.take() {
+        tasks.push(tokio::spawn(drain_stream(
+            BufReader::new(err),
+            backend.clone(),
+            sink.clone(),
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            tunnel_pid,
+            log_writer.clone(),
+        )));
+    }
+
+    let ready_url = prepared.ready_url.clone().or_else(|| backend.public_url());
+    if let Some(pidfile) = &prepared.pidfile
+        && let Some(ready_url) = &ready_url
+    {
+        tasks.push(tokio::spawn(watch_pidfile(
+            pidfile.clone(),
+            state.clone(),
+            spec.clone(),
+            found.clone(),
+            sink.clone(),
+            ready_url.clone(),
+            tunnel_pid,
+        )));
+    } else if let Some(ready_url) = &ready_url {
+        publish_once(state, spec, &found, &sink, ready_url.clone(), tunnel_pid);
+    }
+
+    Ok(TunnelSession {
+        child,
+        tunnel_pid,
+        ready_url: prepared.ready_url,
+        tasks,
+        cleanup_paths: prepared.cleanup_paths,
+    })
+}
+
+#[allow(dead_code)]
+pub fn cloudflare_agent() -> ureq::Agent {
+    let provider: Arc<rustls::crypto::CryptoProvider> = Arc::new(rustls_rustcrypto::provider());
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(provider)
+                .build(),
+        )
+        .build()
+        .new_agent()
+}
+
+pub fn is_allowed_public_url(svc: &Service, config: &Config) -> Result<()> {
+    let Some(url) = svc.public_url.as_deref() else {
+        bail!("service '{}' has no public URL yet", svc.name);
+    };
+    if svc.backend == TunnelBackendKind::CloudflareQuick {
+        ensure!(
+            cloudflared::is_tunnel_url(url),
+            "service '{}' has a malformed public URL (expected https://*.trycloudflare.com)",
+            svc.name
+        );
+        return Ok(());
+    }
+    let Some(profile) = svc.profile.as_deref() else {
+        bail!("service '{}' has no backend profile recorded", svc.name);
+    };
+    let Some(hostname) = svc.hostname.as_deref() else {
+        bail!("service '{}' has no hostname recorded", svc.name);
+    };
+    ensure!(
+        is_valid_hostname(hostname),
+        "service '{}' has a malformed public URL (expected https://{hostname})",
+        svc.name
+    );
+    ensure!(
+        config.anchor_allows_hostname(profile, svc.backend, hostname),
+        "service '{}' public URL is not anchored by profile '{profile}' in the config file",
+        svc.name
+    );
+    let scheme = if svc.backend == TunnelBackendKind::Frp {
+        match config.profiles.get(profile) {
+            Some(ProfileConfig::Frp(p)) => p.scheme.clone().unwrap_or_else(|| "https".to_string()),
+            _ => "https".to_string(),
+        }
+    } else {
+        "https".to_string()
+    };
+    ensure!(
+        url == format!("{scheme}://{hostname}"),
+        "service '{}' has a malformed public URL (expected {scheme}://{hostname})",
+        svc.name
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ServiceKind, StaticFlags};
+    use chrono::TimeZone;
+
+    fn service(
+        backend: TunnelBackendKind,
+        profile: Option<&str>,
+        hostname: Option<&str>,
+        public_url: Option<&str>,
+    ) -> Service {
+        Service {
+            id: 1,
+            name: "svc".to_string(),
+            kind: ServiceKind::Proxy,
+            dir: None,
+            port: 3000,
+            local_url: "http://127.0.0.1:3000".to_string(),
+            public_url: public_url.map(str::to_string),
+            worker_pid: 1,
+            tunnel_pid: None,
+            command_pid: None,
+            static_flags: StaticFlags::default(),
+            created_at: chrono::Utc.timestamp_opt(0, 0).unwrap(),
+            state_dir: PathBuf::from("/tmp/state"),
+            foreground: false,
+            backend,
+            profile: profile.map(str::to_string),
+            hostname: hostname.map(str::to_string),
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
+        }
+    }
+
+    fn named_config() -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "work".to_string(),
+            ProfileConfig::CloudflareNamed(crate::config::CloudflareNamedProfile {
+                account_id: "acc".to_string(),
+                zone_id: "zone".to_string(),
+                hostname: "app.example.com".to_string(),
+                allowed_hostnames: Vec::new(),
+                api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
+                api_base_url: None,
+            }),
+        );
+        profiles.insert(
+            "home".to_string(),
+            ProfileConfig::Sish(crate::config::SishProfile {
+                host: "sish.example.com".to_string(),
+                ssh_port: None,
+                user: None,
+                identity_file: None,
+                domain: "t.example.com".to_string(),
+                allowed_hostnames: Vec::new(),
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn quick_url_gate_accepts_tunnel_urls_and_rejects_spoofs() {
+        let cfg = Config::default();
+        let ok = service(
+            TunnelBackendKind::CloudflareQuick,
+            None,
+            None,
+            Some("https://x.trycloudflare.com"),
+        );
+        assert!(is_allowed_public_url(&ok, &cfg).is_ok());
+        let spoof = service(
+            TunnelBackendKind::CloudflareQuick,
+            None,
+            None,
+            Some("https://evil.example.com"),
+        );
+        let err = is_allowed_public_url(&spoof, &cfg).expect_err("spoof must fail");
+        assert!(
+            err.to_string()
+                .contains("expected https://*.trycloudflare.com"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn named_url_gate_requires_the_config_anchor() {
+        let cfg = named_config();
+        let ok = service(
+            TunnelBackendKind::CloudflareNamed,
+            Some("work"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        assert!(is_allowed_public_url(&ok, &cfg).is_ok());
+        let tampered = service(
+            TunnelBackendKind::CloudflareNamed,
+            Some("work"),
+            Some("evil.example.com"),
+            Some("https://evil.example.com"),
+        );
+        assert!(is_allowed_public_url(&tampered, &cfg).is_err());
+        let missing = service(
+            TunnelBackendKind::CloudflareNamed,
+            Some("absent"),
+            Some("app.example.com"),
+            Some("https://app.example.com"),
+        );
+        assert!(is_allowed_public_url(&missing, &cfg).is_err());
+    }
+
+    #[test]
+    fn sish_url_gate_requires_a_single_label_under_the_domain() {
+        let cfg = named_config();
+        let ok = service(
+            TunnelBackendKind::Sish,
+            Some("home"),
+            Some("api.t.example.com"),
+            Some("https://api.t.example.com"),
+        );
+        assert!(is_allowed_public_url(&ok, &cfg).is_ok());
+        let deep = service(
+            TunnelBackendKind::Sish,
+            Some("home"),
+            Some("a.b.t.example.com"),
+            Some("https://a.b.t.example.com"),
+        );
+        assert!(is_allowed_public_url(&deep, &cfg).is_err());
+    }
+
+    #[test]
+    fn cloudflare_agent_builds_without_network() {
+        let _agent = cloudflare_agent();
+    }
+
+    #[test]
+    fn resolve_defaults_to_quick_without_a_profile() {
+        let args = BackendArgs::default();
+        let resolved = resolve_backend(&args, &Config::default(), "svc", 1).expect("resolve quick");
+        assert_eq!(resolved.kind(), TunnelBackendKind::CloudflareQuick);
+        assert_eq!(resolved.profile(), None);
+    }
+
+    #[test]
+    fn resolve_sish_builds_the_public_hostname() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Sish),
+            profile: Some("home".to_string()),
+            hostname: None,
+            subdomain: Some("api".to_string()),
+        };
+        let resolved = resolve_backend(&args, &cfg, "svc", 1).expect("resolve sish");
+        assert_eq!(resolved.hostname(), Some("api.t.example.com"));
+        assert_eq!(
+            resolved.public_url().as_deref(),
+            Some("https://api.t.example.com")
+        );
+    }
+}

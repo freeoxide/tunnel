@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, TunnelCommand};
 
 /// Poll cadence while a parent waits for a worker to publish the public URL.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -48,6 +48,18 @@ fn reject_misplaced_start_flags(cli: &Cli) -> Result<()> {
     }
     if cli.cors {
         misplaced.push("--cors");
+    }
+    if cli.backend.backend.is_some() {
+        misplaced.push("--backend");
+    }
+    if cli.backend.profile.is_some() {
+        misplaced.push("--profile");
+    }
+    if cli.backend.hostname.is_some() {
+        misplaced.push("--hostname");
+    }
+    if cli.backend.subdomain.is_some() {
+        misplaced.push("--subdomain");
     }
     if misplaced.is_empty() {
         return Ok(());
@@ -90,19 +102,22 @@ pub async fn run(cli: Cli) -> Result<()> {
             port,
             name,
             foreground,
-        }) => proxy::run(port, name, foreground).await,
+            backend,
+        }) => proxy::run(port, name, foreground, backend).await,
         Some(Command::Run {
             port,
             name,
             foreground,
+            backend,
             command,
-        }) => run::run(port, name, foreground, &command).await,
+        }) => run::run(port, name, foreground, backend, &command).await,
         Some(Command::Hook {
             port,
             name,
             foreground,
             keep,
-        }) => hook::run(port, name, foreground, keep).await,
+            backend,
+        }) => hook::run(port, name, foreground, keep, backend).await,
         Some(Command::Drop {
             dir,
             port,
@@ -110,7 +125,14 @@ pub async fn run(cli: Cli) -> Result<()> {
             foreground,
             token,
             max_size,
-        }) => drop::run(dir, port, name, foreground, token, max_size).await,
+            backend,
+        }) => drop::run(dir, port, name, foreground, token, max_size, backend).await,
+        Some(Command::Tunnel { action }) => match action {
+            TunnelCommand::Delete { target } => {
+                let _ = target;
+                bail!("`ft tunnel delete` is not yet implemented")
+            }
+        },
         Some(Command::Sanitize) => sanitize::run().await,
         Some(Command::RunWorker {
             id,
@@ -135,6 +157,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 cli.foreground,
                 cli.yes,
                 static_flags,
+                cli.backend,
             )
             .await
         }
@@ -175,6 +198,23 @@ mod tests {
             err.to_string().contains("--foreground"),
             "message must name --foreground: {err}"
         );
+    }
+
+    #[test]
+    fn misplaced_backend_flags_before_a_subcommand_are_rejected() {
+        for args in [
+            vec!["--backend", "sish", "proxy", "3000"],
+            vec!["--profile", "home", "proxy", "3000"],
+            vec!["--hostname", "go.example.com", "proxy", "3000"],
+            vec!["--subdomain", "api", "proxy", "3000"],
+        ] {
+            let cli = parse(&args);
+            assert!(
+                reject_misplaced_start_flags(&cli).is_err(),
+                "ft {} must be rejected",
+                args.join(" ")
+            );
+        }
     }
 
     #[test]

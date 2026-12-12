@@ -4,7 +4,8 @@ use std::time::Instant;
 use anyhow::{bail, ensure};
 
 use super::{POLL_INTERVAL, POLL_TIMEOUT, doctor, start};
-use crate::cloudflared;
+use crate::cli::BackendArgs;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::{Registry, Service, ServiceKind};
 use crate::output;
@@ -17,6 +18,7 @@ pub async fn run(
     port: u16,
     name: Option<String>,
     foreground: bool,
+    backend_args: BackendArgs,
     command: &[OsString],
 ) -> Result<()> {
     // Refuse before touching any state: clap parses a trailing `--` with
@@ -34,9 +36,10 @@ pub async fn run(
     );
 
     if foreground {
-        crate::cmd::start::run_foreground_with_command(name, Some(port), command).await
+        crate::cmd::start::run_foreground_with_command(name, Some(port), command, backend_args)
+            .await
     } else {
-        run_background(port, name, command).await
+        run_background(port, name, backend_args, command).await
     }
 }
 
@@ -48,11 +51,17 @@ fn command_display(command: &[OsString]) -> String {
         .join(" ")
 }
 
-async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -> Result<()> {
+async fn run_background(
+    port: u16,
+    name: Option<String>,
+    backend_args: BackendArgs,
+    command: &[OsString],
+) -> Result<()> {
     let state = StateDir::new()?;
 
-    // Looked up BEFORE reserving: a missing binary leaves no half-started entry.
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| format!("run-{port}"));
+    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
 
     state.ensure()?;
 
@@ -66,6 +75,8 @@ async fn run_background(port: u16, name: Option<String>, command: &[OsString]) -
         0,
         false,
         Default::default(),
+        &backend_args,
+        &config,
     )?;
 
     let worker_pid = match spawn::spawn_worker_with_command(id, &name, None, port, command) {

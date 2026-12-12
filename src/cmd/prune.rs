@@ -1,11 +1,11 @@
 use crate::error::Result;
 use crate::model::Registry;
-use crate::proc;
+use crate::proc::{self, ProcessIdentity};
 use crate::state::StateDir;
 
 struct Reconciliation {
     stale_names: Vec<String>,
-    orphans_to_reap: Vec<u32>,
+    orphans_to_reap: Vec<(u32, ProcessIdentity)>,
 }
 
 fn classify(reg: &mut Registry) -> Reconciliation {
@@ -23,10 +23,11 @@ fn classify(reg: &mut Registry) -> Reconciliation {
             !s.start_in_progress()
         };
         if is_stale {
-            if let Some(tpid) = s.tunnel_pid
-                && proc::pid_matches(tpid, "cloudflared")
-            {
-                orphans_to_reap.push(tpid);
+            if let Some(tpid) = s.tunnel_pid {
+                let identity = s.process_identity_for_dir(&s.state_dir);
+                if proc::pid_matches_identity(tpid, &identity) {
+                    orphans_to_reap.push((tpid, identity));
+                }
             }
             stale_names.push(s.name);
         } else {
@@ -48,8 +49,8 @@ pub async fn run() -> Result<()> {
 
     // Best-effort reap OUTSIDE the registry lock: signalling never blocks
     // other `ft` invocations and a reap failure can't roll back the prune.
-    for pid in &rec.orphans_to_reap {
-        proc::terminate_orphan(*pid);
+    for (pid, identity) in &rec.orphans_to_reap {
+        proc::terminate_orphan_with(*pid, identity).await;
     }
 
     if rec.stale_names.is_empty() {
@@ -86,6 +87,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

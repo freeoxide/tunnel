@@ -4,6 +4,15 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    Image(&'static str),
+    CmdlineContains {
+        unix_needle: String,
+        windows_image: Option<&'static str>,
+    },
+}
+
 /// Spawn the command child with `PORT=port`; on Unix it leads its own group
 /// ([`own_process_group`]) so [`shutdown_child_command`] takes the subtree down.
 /// Linux PDEATHSIG kills only this child on hard kill; grandchildren survive.
@@ -148,6 +157,36 @@ pub fn pid_matches(pid: u32, needle: &str) -> bool {
     }
 }
 
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+fn cmdline_identity_matches(pid: u32, needle: &str) -> bool {
+    !needle.is_empty() && cmdline_contains(pid, needle)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn cmdline_identity_matches(_pid: u32, _needle: &str) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn pid_matches_identity(pid: u32, identity: &ProcessIdentity) -> bool {
+    match identity {
+        ProcessIdentity::Image(name) => !name.is_empty() && pid_matches(pid, name),
+        ProcessIdentity::CmdlineContains { unix_needle, .. } => {
+            cmdline_identity_matches(pid, unix_needle)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn pid_matches_identity(pid: u32, identity: &ProcessIdentity) -> bool {
+    windows_proc::pid_matches_identity(pid, identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn pid_matches_identity(_pid: u32, _identity: &ProcessIdentity) -> bool {
+    false
+}
+
 /// True if one of *our* workers is alive at `pid` (cmdline/image contains
 /// `run-worker` / `ft.exe`).
 #[cfg(unix)]
@@ -226,6 +265,37 @@ mod windows_proc {
         pid_matches(pid, "run-worker")
     }
 
+    pub fn pid_matches_identity(pid: u32, identity: &super::ProcessIdentity) -> bool {
+        use super::ProcessIdentity;
+        match identity {
+            ProcessIdentity::Image(name) => {
+                if name.is_empty() {
+                    return false;
+                }
+                let want = if name.ends_with(".exe") {
+                    (*name).to_string()
+                } else {
+                    format!("{name}.exe")
+                };
+                image_path(pid).map(|p| p.ends_with(&want)).unwrap_or(false)
+            }
+            ProcessIdentity::CmdlineContains {
+                windows_image: Some(img),
+                ..
+            } => !img.is_empty() && image_path(pid).map(|p| p.ends_with(img)).unwrap_or(false),
+            ProcessIdentity::CmdlineContains {
+                windows_image: None,
+                ..
+            } => false,
+        }
+    }
+
+    pub fn terminate_orphan_with(pid: u32, identity: &super::ProcessIdentity) {
+        if pid_matches_identity(pid, identity) {
+            let _ = terminate(pid);
+        }
+    }
+
     fn terminate(pid: u32) -> bool {
         unsafe {
             let Some(h) = open(pid) else {
@@ -249,10 +319,9 @@ mod windows_proc {
     }
 
     /// Terminate an orphaned cloudflared by pid (gated on identity).
+    #[allow(dead_code)]
     pub fn terminate_orphan(pid: u32) {
-        if pid_matches(pid, "cloudflared") {
-            let _ = terminate(pid);
-        }
+        terminate_orphan_with(pid, &super::ProcessIdentity::Image("cloudflared"));
     }
 
     /// Terminate a spawned command child by pid, no identity needle: sound
@@ -329,6 +398,7 @@ mod windows_proc {
 // `terminate_child` stays private: its only caller is in this module, and an
 // unreferenced `pub use` warns on Windows (invisible to Linux gates).
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub use windows_proc::{
     create_kill_on_close_job, pid_alive, pid_matches, process_exists, shutdown_process_group,
     terminate_foreground, terminate_orphan,
@@ -366,12 +436,33 @@ pub async fn shutdown_process_group(pgid: u32) {
     let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
 }
 
+#[cfg(unix)]
+#[allow(clippy::unused_async)]
+pub async fn terminate_orphan_with(pid: u32, identity: &ProcessIdentity) {
+    if !pid_matches_identity(pid, identity) {
+        return;
+    }
+    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_async)]
+pub async fn terminate_orphan_with(pid: u32, identity: &ProcessIdentity) {
+    #[cfg(windows)]
+    windows_proc::terminate_orphan_with(pid, identity);
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, identity);
+    }
+}
+
 /// Identity-gated SIGTERM of an orphaned cloudflared (PDEATHSIG cannot survive
 /// a host reboot). The gate lives HERE: a locked registry save can sit between
 /// a caller's decision and the signal, so a recycled pid must be re-verified.
 #[cfg(unix)]
+#[allow(dead_code)]
 pub fn terminate_orphan(pid: u32) {
-    if !pid_matches(pid, "cloudflared") {
+    if !pid_matches_identity(pid, &ProcessIdentity::Image("cloudflared")) {
         return;
     }
     let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
@@ -707,6 +798,52 @@ mod tests {
              terminate_orphan/terminate_foreground must refuse non-matching pids"
         );
 
+        child.kill().expect("kill sleep child");
+        child.wait().expect("reap sleep child");
+    }
+
+    #[test]
+    fn pid_matches_identity_image_and_cmdline_contains() {
+        let decoy = spawn_group_decoy("while :; do sleep 30; done", Some("ft-identity-needle"));
+        assert!(pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: "ft-identity-needle".to_string(),
+                windows_image: None
+            }
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: String::new(),
+                windows_image: None
+            }
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::Image("cloudflared")
+        ));
+        assert!(!pid_matches_identity(
+            decoy.pid(),
+            &ProcessIdentity::Image("")
+        ));
+    }
+
+    #[test]
+    fn pid_matches_identity_cmdline_excludes_environment() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("FT_IDENTITY_ENV_NEEDLE", "ft-env-only-needle")
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        assert!(!pid_matches_identity(
+            pid,
+            &ProcessIdentity::CmdlineContains {
+                unix_needle: "ft-env-only-needle".to_string(),
+                windows_image: None
+            }
+        ));
         child.kill().expect("kill sleep child");
         child.wait().expect("reap sleep child");
     }

@@ -1,14 +1,15 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{POLL_INTERVAL, POLL_TIMEOUT};
-use crate::cloudflared;
+use crate::backend::{DrainSink, TunnelSpec};
+use crate::cli::BackendArgs;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::{Registry, Service, ServiceKind, StaticFlags};
 use crate::name;
@@ -33,6 +34,7 @@ pub async fn run(
     foreground: bool,
     yes: bool,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     let dir = resolve_dir(&dir)?;
@@ -45,9 +47,9 @@ pub async fn run(
     }
 
     if foreground {
-        run_foreground_with_options(dir.as_path(), name, port, static_flags).await
+        run_foreground_with_options(dir.as_path(), name, port, static_flags, backend_args).await
     } else {
-        run_background(&dir, name, port, static_flags).await
+        run_background(&dir, name, port, static_flags, backend_args).await
     }
 }
 
@@ -160,6 +162,7 @@ async fn run_background(
     name: Option<String>,
     port: Option<u16>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     let state = StateDir::new()?;
 
@@ -175,7 +178,9 @@ async fn run_background(
         None => port::allocate_free_port()?,
     };
 
-    cloudflared::ensure_installed()?;
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| name::generate_name(dir));
+    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
 
     state.ensure()?;
 
@@ -189,6 +194,8 @@ async fn run_background(
         0,
         false,
         static_flags,
+        &backend_args,
+        &config,
     )?;
 
     let worker_pid = match spawn::spawn_worker(id, &name, Some(dir), port) {
@@ -217,6 +224,8 @@ pub(crate) fn reserve_entry(
     worker_pid: u32,
     foreground: bool,
     static_flags: StaticFlags,
+    backend_args: &BackendArgs,
+    config: &Config,
 ) -> Result<(u64, String)> {
     Registry::update(state, |reg| -> Result<(u64, String)> {
         let name = match &name {
@@ -229,6 +238,7 @@ pub(crate) fn reserve_entry(
         };
         let service_dir = state.ensure_service_dir(&name)?;
         let id = reg.allocate_id();
+        let resolved = crate::backend::resolve_backend(backend_args, config, &name, id)?;
         reg.services.push(Service {
             id,
             name: name.clone(),
@@ -244,6 +254,19 @@ pub(crate) fn reserve_entry(
             created_at: crate::model::now_utc(),
             state_dir: service_dir,
             foreground,
+            backend: resolved.kind(),
+            profile: resolved.profile().map(str::to_string),
+            hostname: resolved.hostname().map(str::to_string),
+            subdomain: resolved.subdomain().map(str::to_string),
+            cf_tunnel_id: match &resolved {
+                crate::backend::ResolvedBackend::CloudflareNamed(p) => p.cf_tunnel_id.clone(),
+                _ => None,
+            },
+            cf_zone_id: match &resolved {
+                crate::backend::ResolvedBackend::CloudflareNamed(p) => Some(p.zone_id.clone()),
+                _ => None,
+            },
+            cf_dns_record_id: None,
         });
         Ok((id, name))
     })?
@@ -422,8 +445,9 @@ pub(crate) async fn run_foreground(
     dir: Option<&Path>,
     name: Option<String>,
     port: Option<u16>,
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(dir, name, port, None, StaticFlags::default()).await
+    run_foreground_inner(dir, name, port, None, StaticFlags::default(), backend_args).await
 }
 
 /// `ft <dir> --foreground` with static-origin flags applied to the server
@@ -433,8 +457,9 @@ pub(crate) async fn run_foreground_with_options(
     name: Option<String>,
     port: Option<u16>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(Some(dir), name, port, None, static_flags).await
+    run_foreground_inner(Some(dir), name, port, None, static_flags, backend_args).await
 }
 
 /// `ft run --port <p> -- <cmd> --foreground`: `ft` spawns `command` (PORT
@@ -443,8 +468,17 @@ pub(crate) async fn run_foreground_with_command(
     name: Option<String>,
     port: Option<u16>,
     command: &[OsString],
+    backend_args: BackendArgs,
 ) -> Result<()> {
-    run_foreground_inner(None, name, port, Some(command), StaticFlags::default()).await
+    run_foreground_inner(
+        None,
+        name,
+        port,
+        Some(command),
+        StaticFlags::default(),
+        backend_args,
+    )
+    .await
 }
 
 async fn run_foreground_inner(
@@ -453,6 +487,7 @@ async fn run_foreground_inner(
     port: Option<u16>,
     command: Option<&[OsString]>,
     static_flags: StaticFlags,
+    backend_args: BackendArgs,
 ) -> Result<()> {
     use crate::server::static_server;
     use tokio::sync::Mutex;
@@ -492,13 +527,14 @@ async fn run_foreground_inner(
         },
     };
 
-    cloudflared::ensure_installed()?;
-
     let base = match (dir, command) {
         (Some(d), _) => name::generate_name(d),
         (None, Some(_)) => format!("run-{port}"),
         (None, None) => format!("proxy-{port}"),
     };
+    let config = Config::load_default()?;
+    let provisional = name.clone().unwrap_or_else(|| base.clone());
+    crate::backend::resolve_backend(&backend_args, &config, &provisional, 0)?.ensure_installed()?;
     // The foreground entry records our own pid so `ft kill` signals this
     // single pid, never the group (which includes the operator's shell).
     let (id, name) = reserve_entry(
@@ -511,16 +547,11 @@ async fn run_foreground_inner(
         std::process::id(),
         true,
         static_flags.clone(),
+        &backend_args,
+        &config,
     )?;
 
     let _entry = EntryGuard::new(state.clone(), id);
-
-    let tunnel_log = state.tunnel_log(&name);
-    let log_writer = Arc::new(Mutex::new(
-        crate::fsutil::open_private_append_async(&tunnel_log)
-            .await
-            .with_context(|| format!("opening tunnel log {}", tunnel_log.display()))?,
-    ));
 
     #[cfg(unix)]
     let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -591,8 +622,26 @@ async fn run_foreground_inner(
         }
     }
 
-    let mut child = match cloudflared::spawn(port) {
-        Ok(c) => c,
+    let resolved = crate::backend::resolve_backend(&backend_args, &config, &name, id)?;
+    let spec = TunnelSpec {
+        service_id: id,
+        name: name.clone(),
+        local_port: port,
+        service_dir: state.service_dir(&name),
+        tunnel_log: state.tunnel_log(&name),
+    };
+    let mut session = match crate::backend::spawn_and_drain(
+        &state,
+        &resolved,
+        &spec,
+        DrainSink::LogAndPrint {
+            name: name.clone(),
+            local_port: port,
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
         Err(e) => {
             if let Some(server) = server_handle.as_mut() {
                 server.abort();
@@ -601,38 +650,10 @@ async fn run_foreground_inner(
             return Err(e);
         }
     };
-    let tunnel_pid = child.id();
-
-    let found = Arc::new(AtomicBool::new(false));
-    let mut tasks = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(out).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
-    if let Some(err) = child.stderr.take() {
-        tasks.push(tokio::spawn(drain_and_announce(
-            BufReader::new(err).lines(),
-            found.clone(),
-            name.clone(),
-            port,
-            state.clone(),
-            id,
-            tunnel_pid,
-            log_writer.clone(),
-        )));
-    }
 
     #[cfg(unix)]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -654,7 +675,7 @@ async fn run_foreground_inner(
     };
     #[cfg(not(unix))]
     let exit_reason = tokio::select! {
-        status = child.wait() => {
+        status = session.child.wait() => {
             match status {
                 Ok(s) => tracing::info!(?s, "cloudflared exited"),
                 Err(e) => tracing::error!(%e, "waiting on cloudflared failed"),
@@ -671,17 +692,13 @@ async fn run_foreground_inner(
         }
     };
 
-    if matches!(exit_reason, ReaderExit::Signal) {
-        cloudflared::shutdown(tunnel_pid, &mut child).await;
-    }
+    session
+        .shutdown(matches!(exit_reason, ReaderExit::Signal))
+        .await;
 
     crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
 
     for task in command_tasks {
-        task.abort();
-    }
-
-    for task in tasks {
         task.abort();
     }
 
@@ -728,54 +745,6 @@ where
             let _ = f.write_all(line.as_bytes()).await;
             let _ = f.write_all(b"\n").await;
             let _ = f.flush().await;
-        }
-    }
-}
-
-/// Mirror `lines` to stdout AND `tunnel.log`, publishing the first discovered
-/// Quick Tunnel URL onto the registry entry. Shared with the hook flow.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn drain_and_announce<R>(
-    mut lines: tokio::io::Lines<R>,
-    found: Arc<AtomicBool>,
-    name: String,
-    port: u16,
-    state: StateDir,
-    id: u64,
-    tunnel_pid: Option<u32>,
-    log_writer: Arc<tokio::sync::Mutex<tokio::fs::File>>,
-) where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
-    use tokio::io::AsyncWriteExt;
-    while let Ok(Some(line)) = lines.next_line().await {
-        println!("{line}");
-        {
-            let mut f = log_writer.lock().await;
-            let _ = f.write_all(line.as_bytes()).await;
-            let _ = f.write_all(b"\n").await;
-            let _ = f.flush().await;
-        }
-        if !found.load(Ordering::Acquire)
-            && let Some(url) = cloudflared::extract_url(&line)
-            && !found.swap(true, Ordering::AcqRel)
-        {
-            println!();
-            println!("Started {name}");
-            println!();
-            println!("Local:   http://127.0.0.1:{port}");
-            println!("Public:  {url}");
-            println!();
-            if let Err(e) = Registry::update(&state, |reg| {
-                if let Some(svc) = reg.find_mut(&id.to_string()) {
-                    svc.public_url = Some(url.clone());
-                    if svc.tunnel_pid.is_none() {
-                        svc.tunnel_pid = tunnel_pid;
-                    }
-                }
-            }) {
-                tracing::error!(%e, "failed to record foreground tunnel URL");
-            }
         }
     }
 }
@@ -847,6 +816,13 @@ mod tests {
                 created_at: crate::model::now_utc(),
                 state_dir: PathBuf::from("/tmp"),
                 foreground: true,
+                backend: Default::default(),
+                profile: None,
+                hostname: None,
+                subdomain: None,
+                cf_tunnel_id: None,
+                cf_zone_id: None,
+                cf_dns_record_id: None,
             });
         })
         .expect("seed entry");

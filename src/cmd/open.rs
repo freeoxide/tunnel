@@ -1,6 +1,7 @@
 use anyhow::bail;
 
-use crate::cloudflared;
+use crate::backend;
+use crate::config::Config;
 use crate::error::Result;
 use crate::model::Registry;
 use crate::state::StateDir;
@@ -19,14 +20,8 @@ pub async fn run(target: String) -> Result<()> {
         bail!("service '{}' has no public URL yet", service.name);
     };
 
-    // public_url lives in user-editable registry.json — re-check its shape
-    // so a tampered field can't point the browser launcher elsewhere.
-    if !cloudflared::is_tunnel_url(url) {
-        bail!(
-            "service '{}' has a malformed public URL (expected https://*.trycloudflare.com)",
-            service.name
-        );
-    }
+    let config = Config::load_default()?;
+    backend::is_allowed_public_url(service, &config)?;
 
     println!("{url}");
 

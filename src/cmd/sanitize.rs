@@ -168,10 +168,11 @@ pub async fn run() -> Result<()> {
     for (svc, action) in &removed {
         match action {
             Action::PruneStale => {
-                if let Some(tpid) = svc.tunnel_pid
-                    && proc::pid_matches(tpid, "cloudflared")
-                {
-                    proc::terminate_orphan(tpid);
+                if let Some(tpid) = svc.tunnel_pid {
+                    let identity = svc.process_identity(&state);
+                    if proc::pid_matches_identity(tpid, &identity) {
+                        proc::terminate_orphan_with(tpid, &identity).await;
+                    }
                 }
                 bullets.push((svc.name.clone(), stale_reason(svc)));
             }
@@ -181,9 +182,10 @@ pub async fn run() -> Result<()> {
                     "foreground zombie reached teardown — sanitize must skip it"
                 );
                 let worker_ours = proc::pid_matches(svc.worker_pid, "run-worker");
+                let identity = svc.process_identity(&state);
                 let cloudflared_ours = svc
                     .tunnel_pid
-                    .map(|p| proc::pid_matches(p, "cloudflared"))
+                    .map(|p| proc::pid_matches_identity(p, &identity))
                     .unwrap_or(false);
                 if worker_ours || cloudflared_ours {
                     proc::shutdown_process_group(svc.worker_pid).await;
@@ -220,6 +222,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 

@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::fsutil;
-use crate::model::{Registry, Service, ServiceKind};
+use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
 use crate::state::StateDir;
 use anyhow::Context;
 use fs2::FileExt;
@@ -174,6 +174,77 @@ impl Registry {
                 }
                 _ => {}
             }
+            match s.backend {
+                TunnelBackendKind::CloudflareQuick => {
+                    if s.cf_tunnel_id.is_some()
+                        || s.cf_zone_id.is_some()
+                        || s.cf_dns_record_id.is_some()
+                    {
+                        anyhow::bail!(
+                            "service {:?} is a cloudflare-quick service and must not carry Cloudflare tunnel ids",
+                            s.name
+                        );
+                    }
+                }
+                TunnelBackendKind::CloudflareNamed => {
+                    let hostname_ok = s
+                        .hostname
+                        .as_deref()
+                        .is_some_and(crate::config::is_valid_hostname);
+                    if !hostname_ok {
+                        anyhow::bail!(
+                            "service {:?} is a cloudflare-named service without a valid hostname",
+                            s.name
+                        );
+                    }
+                    if s.cf_tunnel_id.as_deref().is_none_or(str::is_empty) {
+                        anyhow::bail!(
+                            "service {:?} is a cloudflare-named service without a tunnel id",
+                            s.name
+                        );
+                    }
+                }
+                TunnelBackendKind::Sish => {
+                    if s.profile.as_deref().is_none_or(str::is_empty) {
+                        anyhow::bail!("service {:?} is a sish service without a profile", s.name);
+                    }
+                    if !s
+                        .subdomain
+                        .as_deref()
+                        .is_some_and(crate::config::is_valid_dns_label)
+                    {
+                        anyhow::bail!(
+                            "service {:?} is a sish service without a valid subdomain",
+                            s.name
+                        );
+                    }
+                    if !s
+                        .hostname
+                        .as_deref()
+                        .is_some_and(crate::config::is_valid_hostname)
+                    {
+                        anyhow::bail!(
+                            "service {:?} is a sish service without a valid hostname",
+                            s.name
+                        );
+                    }
+                }
+                TunnelBackendKind::Frp => {
+                    if s.profile.as_deref().is_none_or(str::is_empty) {
+                        anyhow::bail!("service {:?} is an frp service without a profile", s.name);
+                    }
+                    if !s
+                        .hostname
+                        .as_deref()
+                        .is_some_and(crate::config::is_valid_hostname)
+                    {
+                        anyhow::bail!(
+                            "service {:?} is an frp service without a valid hostname",
+                            s.name
+                        );
+                    }
+                }
+            }
         }
         let max_id = self.services.iter().map(|s| s.id).max().unwrap_or(0);
         if self.next_id <= max_id {
@@ -235,7 +306,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Registry, Service, ServiceKind};
+    use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
     use std::path::PathBuf;
 
     fn dummy_service(id: u64, name: &str) -> Service {
@@ -254,6 +325,13 @@ mod tests {
             created_at: crate::model::now_utc(),
             state_dir: PathBuf::from("/tmp/state"),
             foreground: false,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 
@@ -475,6 +553,77 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_cloudflare_ids_on_a_quick_service() {
+        let mut s = dummy_service(1, "a");
+        s.cf_tunnel_id = Some("tid".to_string());
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s],
+        };
+        assert!(reg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_requires_hostname_and_tunnel_id_for_named() {
+        let mut s = dummy_service(1, "a");
+        s.backend = TunnelBackendKind::CloudflareNamed;
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s.clone()],
+        };
+        assert!(reg.validate().is_err(), "named without hostname must fail");
+        s.hostname = Some("app.example.com".to_string());
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s.clone()],
+        };
+        assert!(reg.validate().is_err(), "named without tunnel id must fail");
+        s.cf_tunnel_id = Some("tid".to_string());
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s],
+        };
+        assert!(reg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_requires_profile_subdomain_and_hostname_for_sish() {
+        let mut s = dummy_service(1, "a");
+        s.backend = TunnelBackendKind::Sish;
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s.clone()],
+        };
+        assert!(reg.validate().is_err());
+        s.profile = Some("home".to_string());
+        s.subdomain = Some("api".to_string());
+        s.hostname = Some("api.t.example.com".to_string());
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s],
+        };
+        assert!(reg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_requires_profile_and_hostname_for_frp() {
+        let mut s = dummy_service(1, "a");
+        s.backend = TunnelBackendKind::Frp;
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s.clone()],
+        };
+        assert!(reg.validate().is_err());
+        s.profile = Some("frd".to_string());
+        s.hostname = Some("go.example.com".to_string());
+        let mut reg = Registry {
+            next_id: 2,
+            services: vec![s],
+        };
+        assert!(reg.validate().is_ok());
+    }
+
+    #[test]
     fn validate_rejects_proxy_on_reserved_port() {
         let mut s = dummy_proxy_service(1, "a");
         s.port = 0;
@@ -551,6 +700,13 @@ mod tests {
             created_at: std::time::SystemTime::UNIX_EPOCH.into(),
             state_dir: PathBuf::from("/srv/ft-state/services/blog"),
             foreground: true,
+            backend: Default::default(),
+            profile: None,
+            hostname: None,
+            subdomain: None,
+            cf_tunnel_id: None,
+            cf_zone_id: None,
+            cf_dns_record_id: None,
         }
     }
 
@@ -598,6 +754,13 @@ mod tests {
                 created_at: std::time::SystemTime::UNIX_EPOCH.into(),
                 state_dir: PathBuf::from("/srv/ft-state/services/dev"),
                 foreground: false,
+                backend: Default::default(),
+                profile: None,
+                hostname: None,
+                subdomain: None,
+                cf_tunnel_id: None,
+                cf_zone_id: None,
+                cf_dns_record_id: None,
             }],
         };
         original.save(&state).expect("save");

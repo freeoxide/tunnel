@@ -4,12 +4,16 @@
 
 // Bin-only crate — a bench cannot link it, so this mirrors the src/main.rs
 // module tree via #[path]; that is what keeps `crate::` paths resolving.
+#[path = "../src/backend.rs"]
+mod backend;
 #[path = "../src/cli.rs"]
 mod cli;
 #[path = "../src/cloudflared.rs"]
 mod cloudflared;
 #[path = "../src/cmd/mod.rs"]
 mod cmd;
+#[path = "../src/config.rs"]
+mod config;
 #[path = "../src/error.rs"]
 mod error;
 #[path = "../src/fsutil.rs"]

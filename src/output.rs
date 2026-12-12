@@ -1,5 +1,5 @@
 use crate::cmd::doctor::{Check, CheckStatus};
-use crate::model::{Service, ServiceKind};
+use crate::model::{Service, ServiceKind, TunnelBackendKind};
 use chrono::{Datelike, Timelike};
 use comfy_table::{Cell, ContentArrangement, Table};
 
@@ -143,6 +143,15 @@ pub fn print_detail(service: &Service) {
             if let Some(token) = &service.static_flags.token {
                 println!("Token:        {token}");
             }
+        }
+    }
+    if service.backend != TunnelBackendKind::CloudflareQuick {
+        println!("Backend:      {}", service.backend.as_str());
+        if let Some(profile) = &service.profile {
+            println!("Profile:      {profile}");
+        }
+        if let Some(tunnel_id) = &service.cf_tunnel_id {
+            println!("Tunnel ID:    {tunnel_id}");
         }
     }
     println!("Port:         {}", service.port);
