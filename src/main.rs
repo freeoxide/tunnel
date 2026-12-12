@@ -13,6 +13,7 @@ mod port;
 mod proc;
 mod registry;
 mod server;
+mod sish;
 mod spawn;
 mod state;
 mod worker;

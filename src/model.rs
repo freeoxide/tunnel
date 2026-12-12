@@ -105,8 +105,8 @@ fn is_default_backend(kind: &TunnelBackendKind) -> bool {
 
 pub fn sish_forward_spec(subdomain: Option<&str>, port: u16) -> String {
     match subdomain {
-        Some(s) if !s.is_empty() => format!("{s}:127.0.0.1:{port}"),
-        _ => format!("127.0.0.1:{port}"),
+        Some(s) if !s.is_empty() => format!("{s}:80:127.0.0.1:{port}"),
+        _ => format!("80:127.0.0.1:{port}"),
     }
 }
 

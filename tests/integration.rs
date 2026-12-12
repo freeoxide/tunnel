@@ -3844,6 +3844,7 @@ fn vanished_registry_entry_fails_static_and_run_parents_before_tunnel_up() {
         "the run registry must stay empty of the vanished name: {b_registry_after}"
     );
 }
+
 struct RecordedCfRequest {
     method: String,
     path: String,
@@ -4388,4 +4389,165 @@ fn tunnel_delete_failure_preserves_the_registry_entry() {
     );
     let (ok_kill, out_kill) = run_ft(env.dir.path(), &["kill", "keep-svc"]);
     assert!(ok_kill, "cleanup kill failed: {out_kill}");
+}
+
+#[test]
+fn sish_background_publishes_the_constructed_url_and_kill_cleans_up() {
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "sish e2e marker\n").unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[profiles.sish-test]\nkind = \"sish\"\nhost = \"sish.example.com\"\ndomain = \"tunnels.example.com\"\n",
+    )
+    .unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let args_capture = dir.path().join("ssh-args.txt");
+    let script = r#"#!/bin/sh
+printf '%s\n' "$@" > __ARGS__
+spec=""
+for a in "$@"; do
+  case "$a" in
+    -R*) spec=${a#-R} ;;
+  esac
+done
+case "$spec" in
+  *:80:127.0.0.1:*) ;;
+  *) echo "bad -R spec: $spec" >&2; exit 9 ;;
+esac
+sub=${spec%%:*}
+echo "https://$sub.tunnels.example.com"
+exec sleep 300
+"#
+    .replace("__ARGS__", &args_capture.to_string_lossy());
+    let fake_ssh = bin_dir.join("ssh");
+    fs::write(&fake_ssh, script).unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = path_env_prepending(&bin_dir);
+    let config_arg = config_path.to_string_lossy().into_owned();
+    let site_arg = site.to_string_lossy().into_owned();
+    let port = dead_loopback_port();
+    let port_arg = port.to_string();
+    let argv: Vec<&str> = vec![
+        "--backend",
+        "sish",
+        "--profile",
+        "sish-test",
+        "--name",
+        "sish-site",
+        "--port",
+        &port_arg,
+        &site_arg,
+    ];
+    let (ok_start, out_start) = run_ft_with_env(
+        dir.path(),
+        &argv,
+        &[("PATH", &path_env), ("FT_CONFIG", &config_arg)],
+    );
+    let registry_at_start = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = service_pid_field(&registry_at_start, "sish-site", "worker_pid");
+    let tunnel_pid = service_pid_field(&registry_at_start, "sish-site", "tunnel_pid");
+    let worker_live_at_start = worker_pid > 1 && process_alive_zombie_aware(worker_pid);
+    let ssh_args = fs::read_to_string(&args_capture).unwrap_or_default();
+    let origin_accepts = wait_for_port_accept(port);
+    let tamper = registry_at_start.replacen(
+        "https://sish-site-1.tunnels.example.com",
+        "https://evil.example.com",
+        1,
+    );
+    let tampered_written = tamper != registry_at_start;
+    if tampered_written {
+        let _ = fs::write(registry_path(dir.path()), &tamper);
+    }
+    let (ok_open, out_open) = run_ft_with_env(
+        dir.path(),
+        &["open", "sish-site"],
+        &[("FT_CONFIG", &config_arg)],
+    );
+    let (ok_kill, out_kill) = run_ft(dir.path(), &["kill", "sish-site"]);
+    let registry_after_kill = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_dead_after_kill = worker_pid > 0 && wait_for_process_death(worker_pid);
+    let tunnel_dead_after_kill = tunnel_pid > 0 && wait_for_process_death(tunnel_pid);
+    let port_refused_after_kill = wait_for_port_refusal(port);
+    assert!(ok_start, "sish background start must succeed: {out_start}");
+    assert!(
+        out_start.contains("Started sish-site")
+            && out_start.contains("Public:  https://sish-site-1.tunnels.example.com"),
+        "sish start must announce the constructed URL: {out_start}"
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "sish-site", "backend").as_deref(),
+        Some("sish")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "sish-site", "profile").as_deref(),
+        Some("sish-test")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "sish-site", "subdomain").as_deref(),
+        Some("sish-site-1")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "sish-site", "hostname").as_deref(),
+        Some("sish-site-1.tunnels.example.com")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "sish-site", "public_url").as_deref(),
+        Some("https://sish-site-1.tunnels.example.com")
+    );
+    assert!(
+        ssh_args.contains(&format!("-Rsish-site-1:80:127.0.0.1:{port}")),
+        "the fake ssh must receive the -R forward spec: {ssh_args}"
+    );
+    assert!(
+        ssh_args.contains("BatchMode=yes")
+            && ssh_args.contains("ExitOnForwardFailure=yes")
+            && ssh_args.contains("sish.example.com"),
+        "the fake ssh argv must carry the ssh options and target: {ssh_args}"
+    );
+    assert!(
+        worker_pid > 1 && tunnel_pid > 0,
+        "pids must be recorded: {registry_at_start}"
+    );
+    assert!(
+        worker_live_at_start,
+        "the sish worker must be live at start"
+    );
+    assert!(origin_accepts, "the sish origin must accept connections");
+    assert!(
+        tampered_written,
+        "the registry tamper must land: {registry_at_start}"
+    );
+    assert!(
+        !ok_open,
+        "`ft open` must refuse a tampered registry URL: {out_open}"
+    );
+    assert!(
+        out_open.contains("malformed public URL"),
+        "the tamper refusal must name the malformed URL: {out_open}"
+    );
+    assert!(
+        ok_kill,
+        "`ft kill` must clean up the sish service: {out_kill}"
+    );
+    assert!(
+        !registry_after_kill.contains("sish-site"),
+        "kill must remove the sish entry: {registry_after_kill}"
+    );
+    assert!(
+        worker_dead_after_kill,
+        "the sish worker must be dead after kill"
+    );
+    assert!(
+        tunnel_dead_after_kill,
+        "the sish tunnel must be dead after kill"
+    );
+    assert!(
+        port_refused_after_kill,
+        "the sish origin must refuse after kill"
+    );
 }

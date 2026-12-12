@@ -1090,3 +1090,94 @@ mod windows_tests {
         drop(guard);
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod sish_identity_tests {
+    use super::*;
+
+    struct SishDecoy {
+        child: std::process::Child,
+    }
+
+    impl SishDecoy {
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+    }
+
+    impl Drop for SishDecoy {
+        fn drop(&mut self) {
+            let group = Pid::from_raw(-(self.child.id() as i32));
+            let _ = kill(group, Signal::SIGKILL);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn spawn_sish_decoy(extra_args: &[&str], ready_needle: &str) -> SishDecoy {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("while :; do sleep 30; done")
+            .args(extra_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sish decoy");
+        let decoy = SishDecoy { child };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_matches(decoy.pid(), ready_needle) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sish decoy never became probe-ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        decoy
+    }
+
+    #[tokio::test]
+    async fn sish_identity_matches_only_the_decoy_carrying_our_forward_spec() {
+        let needle = crate::model::sish_forward_spec(Some("mysub-42"), 8080);
+        assert_eq!(needle, "mysub-42:80:127.0.0.1:8080");
+        assert!(needle.contains(":80:127.0.0.1:"));
+        assert_ne!(needle, "ssh");
+        let identity = ProcessIdentity::CmdlineContains {
+            unix_needle: needle.clone(),
+            windows_image: None,
+        };
+        let forward_arg = format!("-R{needle}");
+        let mut matching = spawn_sish_decoy(&["ssh", &forward_arg, "sish.example.com"], &needle);
+        assert!(pid_matches_identity(matching.pid(), &identity));
+        terminate_orphan_with(matching.pid(), &identity).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matching
+            .child
+            .try_wait()
+            .expect("try_wait matching decoy")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching decoy did not die within the bound"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut foreign =
+            spawn_sish_decoy(&["ssh", "user@other.example.com"], "user@other.example.com");
+        assert!(!pid_matches_identity(foreign.pid(), &identity));
+        terminate_orphan_with(foreign.pid(), &identity).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            foreign
+                .child
+                .try_wait()
+                .expect("try_wait foreign decoy")
+                .is_none(),
+            "the unrelated ssh session must survive the identity-gated signal"
+        );
+        assert!(process_exists(foreign.pid()));
+    }
+}

@@ -34,6 +34,8 @@ mod proc;
 mod registry;
 #[path = "../src/server/mod.rs"]
 mod server;
+#[path = "../src/sish.rs"]
+mod sish;
 #[path = "../src/spawn.rs"]
 mod spawn;
 #[path = "../src/state.rs"]

@@ -235,12 +235,7 @@ impl ResolvedBackend {
             ResolvedBackend::CloudflareQuick | ResolvedBackend::CloudflareNamed(_) => {
                 cloudflared::ensure_installed()
             }
-            ResolvedBackend::Sish(_) => match toride_runner::discovery::find_binary("ssh") {
-                Ok(path) => Ok(path),
-                Err(_) => {
-                    bail!("ssh was not found on PATH; install OpenSSH to use the sish backend")
-                }
-            },
+            ResolvedBackend::Sish(_) => crate::sish::ensure_installed(),
             ResolvedBackend::Frp(_) => match toride_runner::discovery::find_binary("frpc") {
                 Ok(path) => Ok(path),
                 Err(_) => bail!("frpc was not found on PATH; install frp to use the frp backend"),
@@ -261,7 +256,11 @@ impl ResolvedBackend {
                     LineVerdict::Ignore
                 }
             }
-            ResolvedBackend::Sish(_) | ResolvedBackend::Frp(_) => LineVerdict::Ignore,
+            ResolvedBackend::Sish(p) => match p.hostname.as_deref() {
+                Some(host) => crate::sish::observe_line(host, line),
+                None => LineVerdict::Ignore,
+            },
+            ResolvedBackend::Frp(_) => LineVerdict::Ignore,
         }
     }
 
@@ -323,6 +322,7 @@ impl ResolvedBackend {
                     cleanup_paths: vec![abs_pidfile],
                 })
             }
+            ResolvedBackend::Sish(s) => crate::sish::spawn(s, spec),
             other => bail!("backend '{}' is not yet implemented", other.kind().as_str()),
         }
     }
@@ -705,20 +705,20 @@ pub async fn spawn_and_drain(
         )));
     }
 
-    let ready_url = prepared.ready_url.clone().or_else(|| backend.public_url());
-    if let Some(pidfile) = &prepared.pidfile
-        && let Some(ready_url) = &ready_url
-    {
-        tasks.push(tokio::spawn(watch_pidfile(
-            pidfile.clone(),
-            state.clone(),
-            spec.clone(),
-            found.clone(),
-            sink.clone(),
-            ready_url.clone(),
-            tunnel_pid,
-        )));
-    } else if let Some(ready_url) = &ready_url {
+    let fallback_url = prepared.ready_url.clone().or_else(|| backend.public_url());
+    if let Some(pidfile) = &prepared.pidfile {
+        if let Some(ready_url) = &fallback_url {
+            tasks.push(tokio::spawn(watch_pidfile(
+                pidfile.clone(),
+                state.clone(),
+                spec.clone(),
+                found.clone(),
+                sink.clone(),
+                ready_url.clone(),
+                tunnel_pid,
+            )));
+        }
+    } else if let Some(ready_url) = &prepared.ready_url {
         publish_once(state, spec, &found, &sink, ready_url.clone(), tunnel_pid);
     }
 
