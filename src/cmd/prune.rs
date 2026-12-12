@@ -1,17 +1,21 @@
+use std::path::PathBuf;
+
 use crate::error::Result;
-use crate::model::Registry;
+use crate::model::{Registry, TunnelBackendKind};
 use crate::proc::{self, ProcessIdentity};
 use crate::state::StateDir;
 
 struct Reconciliation {
     stale_names: Vec<String>,
     orphans_to_reap: Vec<(u32, ProcessIdentity)>,
+    frp_configs: Vec<PathBuf>,
 }
 
 fn classify(reg: &mut Registry) -> Reconciliation {
     let mut keep = Vec::new();
     let mut stale_names = Vec::new();
     let mut orphans_to_reap = Vec::new();
+    let mut frp_configs = Vec::new();
     for s in std::mem::take(&mut reg.services) {
         let is_stale = if s.worker_pid != 0 {
             if s.foreground {
@@ -29,6 +33,9 @@ fn classify(reg: &mut Registry) -> Reconciliation {
                     orphans_to_reap.push((tpid, identity));
                 }
             }
+            if s.backend == TunnelBackendKind::Frp {
+                frp_configs.push(s.state_dir.join("frpc.toml"));
+            }
             stale_names.push(s.name);
         } else {
             keep.push(s);
@@ -38,6 +45,7 @@ fn classify(reg: &mut Registry) -> Reconciliation {
     Reconciliation {
         stale_names,
         orphans_to_reap,
+        frp_configs,
     }
 }
 
@@ -51,6 +59,9 @@ pub async fn run() -> Result<()> {
     // other `ft` invocations and a reap failure can't roll back the prune.
     for (pid, identity) in &rec.orphans_to_reap {
         proc::terminate_orphan_with(*pid, identity).await;
+    }
+    for path in &rec.frp_configs {
+        let _ = std::fs::remove_file(path);
     }
 
     if rec.stale_names.is_empty() {

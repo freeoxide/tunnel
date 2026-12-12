@@ -62,7 +62,13 @@ async fn run_background(port: u16, name: Option<String>, backend_args: BackendAr
         Ok(pair) => pair,
         Err(e) => {
             if let Some(b) = &bootstrap {
-                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
             }
             return Err(e);
         }
@@ -72,7 +78,7 @@ async fn run_background(port: u16, name: Option<String>, backend_args: BackendAr
         && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
     {
         start::remove_reservation(&state, id);
-        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
         return Err(e);
     }
 
@@ -80,10 +86,32 @@ async fn run_background(port: u16, name: Option<String>, backend_args: BackendAr
         Ok(pid) => pid,
         Err(e) => {
             start::remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    start::record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = start::record_worker_pid(&state, id, worker_pid) {
+        start::teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
-    start::poll_for_url(&state, id, &name, worker_pid).await
+    let result = start::poll_for_url(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    result
 }

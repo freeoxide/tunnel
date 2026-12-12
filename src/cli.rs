@@ -307,12 +307,11 @@ mod tests {
     use super::{Cli, Command};
     use clap::Parser as _;
 
-    static FT_TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
-        let _guard = FT_TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the test binary's only env mutation, and every clap parse
-        // the tests execute runs under this same lock.
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, shared by every env-mutating test.
         unsafe { std::env::remove_var("FT_TOKEN") };
         Cli::try_parse_from(std::iter::once("ft").chain(args.iter().copied()))
     }

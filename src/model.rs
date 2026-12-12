@@ -246,6 +246,18 @@ impl Service {
     }
 }
 
+/// A remotely-managed Cloudflare tunnel kept after its local service stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTunnel {
+    pub name: String,
+    pub profile: String,
+    pub hostname: String,
+    pub cf_tunnel_id: String,
+    pub cf_zone_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_dns_record_id: Option<String>,
+}
+
 /// On-disk registry of all known services.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -254,6 +266,8 @@ pub struct Registry {
     pub next_id: u64,
     #[serde(default)]
     pub services: Vec<Service>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<RemoteTunnel>,
 }
 
 impl Default for Registry {
@@ -261,6 +275,7 @@ impl Default for Registry {
         Self {
             next_id: 1,
             services: Vec::new(),
+            tunnels: Vec::new(),
         }
     }
 }

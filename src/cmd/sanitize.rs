@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use crate::cmd::doctor::origin_alive_async;
 use crate::error::Result;
-use crate::model::{Registry, Service, ServiceKind};
+use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
 use crate::output;
 use crate::proc;
 use crate::state::StateDir;
@@ -166,6 +166,9 @@ pub async fn run() -> Result<()> {
 
     let mut bullets = Vec::new();
     for (svc, action) in &removed {
+        if svc.backend == TunnelBackendKind::Frp {
+            let _ = std::fs::remove_file(state.frpc_config_path(&svc.name));
+        }
         match action {
             Action::PruneStale => {
                 if let Some(tpid) = svc.tunnel_pid {

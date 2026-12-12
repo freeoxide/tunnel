@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::model::{Registry, Service, TunnelBackendKind};
 use crate::state::StateDir;
 use anyhow::{Context, bail, ensure};
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,12 +73,35 @@ pub struct ResolvedFrp {
     pub subdomain: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NamedBootstrap {
     pub tunnel_id: String,
     pub zone_id: String,
     pub dns_record_id: Option<String>,
     pub tunnel_token: String,
+}
+
+impl std::fmt::Debug for NamedBootstrap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamedBootstrap")
+            .field("tunnel_id", &self.tunnel_id)
+            .field("zone_id", &self.zone_id)
+            .field("dns_record_id", &self.dns_record_id)
+            .field("tunnel_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub(crate) fn cloudflare_named_args(token_path: &Path, pidfile: &Path) -> Vec<OsString> {
+    vec![
+        "tunnel".into(),
+        "--no-autoupdate".into(),
+        "--pidfile".into(),
+        pidfile.as_os_str().to_owned(),
+        "run".into(),
+        "--token-file".into(),
+        token_path.as_os_str().to_owned(),
+    ]
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf> {
@@ -106,6 +130,18 @@ pub async fn prepare_named_tunnel(
             "hostname '{}' is already claimed by live service '{}'",
             p.hostname,
             existing.name
+        );
+    }
+    if let Some(existing) = registry
+        .tunnels
+        .iter()
+        .find(|tunnel| tunnel.hostname.eq_ignore_ascii_case(&p.hostname))
+    {
+        bail!(
+            "hostname '{}' is already claimed by remote tunnel '{}' ({})",
+            p.hostname,
+            existing.name,
+            existing.cf_tunnel_id
         );
     }
     let api_token = crate::cloudflare_api::api_token_from_env(&p.api_token_env)?;
@@ -155,12 +191,33 @@ pub(crate) async fn rollback_named_bootstrap(
         api_token,
         p.account_id.clone(),
         Some(p.zone_id.clone()),
-        bootstrap.dns_record_id.clone(),
+        bootstrap.dns_record_id.as_deref().map(ToOwned::to_owned),
         bootstrap.tunnel_id.clone(),
     )
     .await
     {
         tracing::warn!(%e, tunnel_id = %bootstrap.tunnel_id, "failed to roll back Cloudflare tunnel");
+    }
+}
+
+pub(crate) async fn cleanup_failed_named_bootstrap(
+    state: &StateDir,
+    name: &str,
+    resolved: &ResolvedBackend,
+    bootstrap: &NamedBootstrap,
+) {
+    rollback_named_bootstrap(resolved, bootstrap).await;
+    let mut remove_files = true;
+    let _ = Registry::update(state, |reg| {
+        remove_files = !reg.services.iter().any(|svc| {
+            svc.name == name && svc.cf_tunnel_id.as_deref() != Some(bootstrap.tunnel_id.as_str())
+        });
+        reg.tunnels
+            .retain(|tunnel| tunnel.cf_tunnel_id != bootstrap.tunnel_id);
+    });
+    if remove_files {
+        let _ = std::fs::remove_file(state.cloudflare_token_path(name));
+        let _ = std::fs::remove_file(state.cloudflare_pidfile_path(name));
     }
 }
 
@@ -178,6 +235,11 @@ pub(crate) fn write_cloudflare_token(state: &StateDir, name: &str, token: &str) 
     let mut file = opts
         .open(&path)
         .with_context(|| format!("writing Cloudflare tunnel token {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     file.write_all(token.as_bytes())
         .with_context(|| format!("writing Cloudflare tunnel token {}", path.display()))?;
     file.write_all(b"\n")
@@ -299,17 +361,14 @@ impl ResolvedBackend {
                 let abs_pidfile = absolute_path(&pidfile)?;
                 let cloudflared = cloudflared::ensure_installed()?;
                 let mut cmd = tokio::process::Command::new(cloudflared);
-                cmd.args(["tunnel", "--no-autoupdate", "run", "--token-file"])
-                    .arg(&abs_token)
-                    .arg("--pidfile")
-                    .arg(&abs_pidfile)
+                cmd.args(cloudflare_named_args(&abs_token, &abs_pidfile))
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
                 #[cfg(target_os = "linux")]
                 unsafe {
-                    // SAFETY: parent_death_signal only issues prctl/getppid and returns
-                    // Err on failure, so exec is refused rather than spawned without it.
+                    // SAFETY: parent_death_signal only issues prctl/getppid syscalls, allocates
+                    // no heap, and returns Err on failure so exec is refused rather than spawned without it.
                     cmd.pre_exec(crate::proc::parent_death_signal);
                 }
                 let child = cmd
@@ -455,6 +514,10 @@ pub fn resolve_backend(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
             );
+            ensure!(
+                config.anchor_allows_hostname(profile, kind, &hostname),
+                "hostname '{hostname}' is not anchored by profile '{profile}'"
+            );
             Ok(ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
                 profile: profile.to_string(),
                 account_id: p.account_id.clone(),
@@ -483,6 +546,10 @@ pub fn resolve_backend(
             ensure!(
                 is_valid_hostname(&hostname),
                 "hostname '{hostname}' is not a valid hostname"
+            );
+            ensure!(
+                config.anchor_allows_hostname(profile, kind, &hostname),
+                "hostname '{hostname}' is not anchored by profile '{profile}'"
             );
             Ok(ResolvedBackend::Sish(ResolvedSish {
                 profile: profile.to_string(),
@@ -523,20 +590,27 @@ pub fn resolve_backend(
                 .hostname
                 .clone()
                 .or(constructed)
-                .or_else(|| p.hostname.clone());
-            if let Some(host) = &hostname {
-                ensure!(
-                    is_valid_hostname(host),
-                    "hostname '{host}' is not a valid hostname"
-                );
-            }
+                .or_else(|| p.hostname.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "frp profile '{profile}' cannot derive a public hostname; set hostname/subdomain_host or pass --hostname"
+                    )
+                })?;
+            ensure!(
+                is_valid_hostname(&hostname),
+                "hostname '{hostname}' is not a valid hostname"
+            );
+            ensure!(
+                config.anchor_allows_hostname(profile, kind, &hostname),
+                "hostname '{hostname}' is not anchored by profile '{profile}'"
+            );
             Ok(ResolvedBackend::Frp(ResolvedFrp {
                 profile: profile.to_string(),
                 server_addr: p.server_addr.clone(),
                 server_port: p.server_port,
                 mode: p.mode,
                 subdomain_host: p.subdomain_host.clone(),
-                hostname,
+                hostname: Some(hostname),
                 allowed_hostnames: p.allowed_hostnames.clone(),
                 token_env: p.token_env.clone(),
                 tls_enable: p.tls_enable,
@@ -609,6 +683,9 @@ fn publish_once(
     if found.swap(true, Ordering::AcqRel) {
         return;
     }
+    if closing.load(Ordering::Acquire) {
+        return;
+    }
     if let Err(e) = publish_url(state, spec.service_id, &spec.name, url.clone(), tunnel_pid) {
         tracing::error!(%e, "failed to record tunnel URL");
         return;
@@ -639,8 +716,7 @@ async fn drain_stream<R>(
                 }
                 {
                     let mut f = log_writer.lock().await;
-                    let _ = f.write_all(line.as_bytes()).await;
-                    let _ = f.write_all(b"\n").await;
+                    let _ = f.write_all(format!("{line}\n").as_bytes()).await;
                     let _ = f.flush().await;
                 }
                 if !found.load(Ordering::Acquire)
@@ -702,6 +778,9 @@ pub async fn spawn_and_drain(
         Ok(f) => Arc::new(Mutex::new(f)),
         Err(e) => {
             cloudflared::shutdown(tunnel_pid, &mut child).await;
+            for path in &prepared.cleanup_paths {
+                let _ = std::fs::remove_file(path);
+            }
             return Err(e)
                 .with_context(|| format!("opening tunnel log {}", spec.tunnel_log.display()));
         }
@@ -1026,5 +1105,128 @@ mod tests {
         assert_eq!(resolved.kind(), TunnelBackendKind::CloudflareNamed);
         assert_eq!(resolved.profile(), Some("work"));
         assert_eq!(resolved.hostname(), Some("app.example.com"));
+    }
+
+    fn frp_config() -> Config {
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "frd".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: Some("app.example.com".to_string()),
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        profiles.insert(
+            "bad".to_string(),
+            ProfileConfig::Frp(crate::config::FrpProfile {
+                server_addr: "frp.example.com".to_string(),
+                server_port: 7000,
+                mode: FrpMode::CustomDomains,
+                subdomain_host: None,
+                hostname: None,
+                allowed_hostnames: Vec::new(),
+                token_env: None,
+                tls_enable: None,
+                scheme: None,
+            }),
+        );
+        Config {
+            default_backend: None,
+            profiles,
+        }
+    }
+
+    #[test]
+    fn cloudflare_named_args_put_pidfile_before_run_and_token_file_after_run() {
+        let args = cloudflare_named_args(Path::new("/tmp/tok"), Path::new("/tmp/pid"));
+        let got: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "tunnel",
+                "--no-autoupdate",
+                "--pidfile",
+                "/tmp/pid",
+                "run",
+                "--token-file",
+                "/tmp/tok"
+            ]
+        );
+        let pidfile = got.iter().position(|a| a == "--pidfile").expect("pidfile");
+        let run = got.iter().position(|a| a == "run").expect("run");
+        let token_file = got
+            .iter()
+            .position(|a| a == "--token-file")
+            .expect("token-file");
+        assert!(pidfile < run, "pidfile must precede run: {got:?}");
+        assert!(token_file > run, "token-file must follow run: {got:?}");
+    }
+
+    #[test]
+    fn named_debug_redacts_the_tunnel_token() {
+        let bootstrap = NamedBootstrap {
+            tunnel_id: "tid".to_string(),
+            zone_id: "zone".to_string(),
+            dns_record_id: Some("dns".to_string()),
+            tunnel_token: "super-secret-token".to_string(),
+        };
+        let rendered = format!("{bootstrap:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
+    fn resolve_frp_without_a_derivable_hostname_fails() {
+        let cfg = frp_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("bad".to_string()),
+            hostname: None,
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("frp without a hostname must fail at resolution");
+        assert!(
+            err.to_string().contains("cannot derive a public hostname"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_named_rejects_an_unanchored_hostname_override() {
+        let cfg = named_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::CloudflareNamed),
+            profile: Some("work".to_string()),
+            hostname: Some("evil.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("unanchored named hostname must fail at resolution");
+        assert!(err.to_string().contains("not anchored"), "{err}");
+    }
+
+    #[test]
+    fn resolve_frp_rejects_an_unanchored_hostname_override() {
+        let cfg = frp_config();
+        let args = BackendArgs {
+            backend: Some(TunnelBackendKind::Frp),
+            profile: Some("frd".to_string()),
+            hostname: Some("other.example.com".to_string()),
+            subdomain: None,
+        };
+        let err = resolve_backend(&args, &cfg, "svc", 1)
+            .expect_err("unanchored frp hostname must fail at resolution");
+        assert!(err.to_string().contains("not anchored"), "{err}");
     }
 }

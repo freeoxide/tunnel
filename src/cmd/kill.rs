@@ -82,10 +82,28 @@ pub async fn run(target: String) -> Result<()> {
         }
     }
     if service.backend == TunnelBackendKind::CloudflareNamed {
-        println!(
-            "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
-            service.name
-        );
+        let tunnel_id = service.cf_tunnel_id.clone().unwrap_or_else(|| {
+            Registry::load(&state)
+                .ok()
+                .and_then(|reg| {
+                    reg.tunnels
+                        .iter()
+                        .find(|tunnel| tunnel.name == service.name)
+                        .map(|tunnel| tunnel.cf_tunnel_id.clone())
+                })
+                .unwrap_or_default()
+        });
+        if tunnel_id.is_empty() {
+            println!(
+                "Note: remote Cloudflare tunnel kept; run 'ft tunnel delete {}' to remove it.",
+                service.name
+            );
+        } else {
+            println!(
+                "Note: remote Cloudflare tunnel {tunnel_id} kept; run 'ft tunnel delete {}' to remove it.",
+                service.name
+            );
+        }
     }
     Ok(())
 }
@@ -97,7 +115,7 @@ pub(crate) struct TeardownOutcome {
 
 pub(crate) async fn teardown_service(state: &StateDir, svc: &Service) -> TeardownOutcome {
     let identity = svc.process_identity(state);
-    match teardown_kind(svc) {
+    let outcome = match teardown_kind(svc) {
         TeardownKind::ForegroundDirect => {
             let worker_ours = proc::pid_matches(svc.worker_pid, "--foreground");
             let tunnel_ours = svc
@@ -136,7 +154,11 @@ pub(crate) async fn teardown_service(state: &StateDir, svc: &Service) -> Teardow
                 still_alive: still_worker || still_tunnel,
             }
         }
+    };
+    if svc.backend == TunnelBackendKind::Frp {
+        let _ = std::fs::remove_file(state.frpc_config_path(&svc.name));
     }
+    outcome
 }
 
 #[cfg(test)]

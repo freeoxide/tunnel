@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::fsutil;
-use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
+use crate::model::{Registry, RemoteTunnel, Service, ServiceKind, TunnelBackendKind};
 use crate::state::StateDir;
 use anyhow::Context;
 use fs2::FileExt;
@@ -106,6 +106,8 @@ impl Registry {
     /// Atomic durable persist: 0600 temp + fsync → rename; the previous blob
     /// is promoted to `.bak` only if it parses+validates (known-good point).
     pub fn save(&self, state: &StateDir) -> Result<()> {
+        let mut validated = self.clone();
+        validated.validate()?;
         let path = state.registry_path();
         let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_vec(self).context("encoding registry")?;
@@ -246,6 +248,26 @@ impl Registry {
                 }
             }
         }
+        let mut tunnel_ids = std::collections::HashSet::new();
+        for tunnel in &self.tunnels {
+            if tunnel.name.is_empty()
+                || tunnel.profile.is_empty()
+                || tunnel.cf_tunnel_id.is_empty()
+                || tunnel.cf_zone_id.is_empty()
+            {
+                anyhow::bail!("remote tunnel {:?} is missing required fields", tunnel.name);
+            }
+            if !crate::config::is_valid_hostname(&tunnel.hostname) {
+                anyhow::bail!(
+                    "remote tunnel {:?} has an invalid hostname {:?}",
+                    tunnel.name,
+                    tunnel.hostname
+                );
+            }
+            if !tunnel_ids.insert(tunnel.cf_tunnel_id.as_str()) {
+                anyhow::bail!("duplicate remote tunnel id {:?}", tunnel.cf_tunnel_id);
+            }
+        }
         let max_id = self.services.iter().map(|s| s.id).max().unwrap_or(0);
         if self.next_id <= max_id {
             self.next_id = max_id.saturating_add(1);
@@ -262,6 +284,7 @@ impl Registry {
         let _lock = acquire_lock(state)?;
         let mut reg = Registry::load(state)?;
         let result = f(&mut reg);
+        reg.validate()?;
         reg.save(state)?;
         Ok(result)
     }
@@ -298,6 +321,13 @@ impl Registry {
             .map(|i| self.services.remove(i))
     }
 
+    pub fn upsert_remote_tunnel(&mut self, tunnel: RemoteTunnel) {
+        self.tunnels.retain(|existing| {
+            existing.name != tunnel.name && existing.cf_tunnel_id != tunnel.cf_tunnel_id
+        });
+        self.tunnels.push(tunnel);
+    }
+
     /// True if a service with this name is already registered.
     pub fn name_exists(&self, name: &str) -> bool {
         self.services.iter().any(|s| s.name == name)
@@ -306,7 +336,7 @@ impl Registry {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{Registry, Service, ServiceKind, TunnelBackendKind};
+    use crate::model::{Registry, RemoteTunnel, Service, ServiceKind, TunnelBackendKind};
     use std::path::PathBuf;
 
     fn dummy_service(id: u64, name: &str) -> Service {
@@ -407,6 +437,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 100,
             services: Vec::new(),
+            tunnels: Vec::new(),
         };
         assert_eq!(reg.allocate_id(), 100);
         assert_eq!(reg.allocate_id(), 101);
@@ -504,12 +535,14 @@ mod tests {
         let mut reg = Registry {
             next_id: 1,
             services: vec![dummy_service(5, "a"), dummy_service(5, "dup")],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err(), "duplicate id must be rejected");
 
         let mut reg = Registry {
             next_id: 1,
             services: vec![dummy_service(7, "a")],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_ok());
         assert_eq!(
@@ -525,6 +558,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(
             reg.validate().is_err(),
@@ -539,6 +573,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err(), "proxy with dir must be rejected");
     }
@@ -548,6 +583,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![dummy_proxy_service(1, "a")],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_ok(), "proxy without dir is consistent");
     }
@@ -559,6 +595,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err());
     }
@@ -570,18 +607,21 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s.clone()],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err(), "named without hostname must fail");
         s.hostname = Some("app.example.com".to_string());
         let mut reg = Registry {
             next_id: 2,
             services: vec![s.clone()],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err(), "named without tunnel id must fail");
         s.cf_tunnel_id = Some("tid".to_string());
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_ok());
     }
@@ -593,6 +633,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s.clone()],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err());
         s.profile = Some("home".to_string());
@@ -601,6 +642,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_ok());
     }
@@ -612,6 +654,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s.clone()],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err());
         s.profile = Some("frd".to_string());
@@ -619,6 +662,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_ok());
     }
@@ -630,6 +674,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![s],
+            tunnels: Vec::new(),
         };
         assert!(reg.validate().is_err(), "proxy on port 0 must be rejected");
     }
@@ -720,6 +765,7 @@ mod tests {
         let original = Registry {
             next_id: 43,
             services: vec![fully_populated_service()],
+            tunnels: Vec::new(),
         };
         original.save(&state).expect("save");
 
@@ -762,6 +808,7 @@ mod tests {
                 cf_zone_id: None,
                 cf_dns_record_id: None,
             }],
+            tunnels: Vec::new(),
         };
         original.save(&state).expect("save");
 
@@ -785,11 +832,13 @@ mod tests {
             let first = Registry {
                 next_id: 43,
                 services: vec![fully_populated_service()],
+                tunnels: Vec::new(),
             };
             first.save(&state).expect("first save");
             let second = Registry {
                 next_id: 44,
                 services: Vec::new(),
+                tunnels: Vec::new(),
             };
             second
                 .save(&state)
@@ -827,6 +876,7 @@ mod tests {
         let good = Registry {
             next_id: 43,
             services: vec![fully_populated_service()],
+            tunnels: Vec::new(),
         };
         good.save(&state).expect("seed save");
         let live = state.registry_path();
@@ -885,6 +935,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![dummy_service(1, "x")],
+            tunnels: Vec::new(),
         };
         let base = serde_json::to_vec(&reg).expect("serialize base");
         let name = "p".repeat(1 + (bound - base.len()));
@@ -945,6 +996,7 @@ mod tests {
         let mut reg = Registry {
             next_id: 2,
             services: vec![dummy_service(1, "x")],
+            tunnels: Vec::new(),
         };
         let base = serde_json::to_vec(&reg).expect("serialize base");
         let name = "p".repeat(1 + (target - base.len()));
@@ -959,5 +1011,67 @@ mod tests {
         assert!(loaded.name_exists(&name));
         assert_eq!(loaded.services.len(), 1);
         assert_eq!(loaded.services[0].name, name);
+    }
+
+    fn remote_tunnel(tunnel_id: &str) -> RemoteTunnel {
+        RemoteTunnel {
+            name: "named-svc".to_string(),
+            profile: "work".to_string(),
+            hostname: "app.example.com".to_string(),
+            cf_tunnel_id: tunnel_id.to_string(),
+            cf_zone_id: "zone1".to_string(),
+            cf_dns_record_id: Some("dns-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_remote_tunnel_ledger_entries() {
+        let mut reg = Registry::default();
+        reg.tunnels.push(remote_tunnel("tid-1"));
+        assert!(reg.validate().is_ok());
+
+        let mut duplicate = reg.clone();
+        let mut second = remote_tunnel("tid-1");
+        second.name = "other".to_string();
+        duplicate.tunnels.push(second);
+        assert!(
+            duplicate.validate().is_err(),
+            "duplicate tunnel id must fail"
+        );
+
+        let mut bad_host = Registry::default();
+        let mut tunnel = remote_tunnel("tid-2");
+        tunnel.hostname = "not a host".to_string();
+        bad_host.tunnels.push(tunnel);
+        assert!(bad_host.validate().is_err(), "invalid hostname must fail");
+
+        let mut missing = Registry::default();
+        let mut tunnel = remote_tunnel("tid-3");
+        tunnel.profile = String::new();
+        missing.tunnels.push(tunnel);
+        assert!(missing.validate().is_err(), "empty profile must fail");
+    }
+
+    #[test]
+    fn update_refuses_an_invalid_mutation_without_writing_to_disk() {
+        use crate::state::StateDir;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = StateDir::new_at(tmp.path().join("ft-state"));
+        state.ensure().expect("ensure");
+        Registry::default().save(&state).expect("seed");
+        let before = std::fs::read(state.registry_path()).expect("read seed");
+
+        let result = Registry::update(&state, |reg| {
+            let mut svc = dummy_service(9, "bad-frp");
+            svc.backend = TunnelBackendKind::Frp;
+            svc.profile = Some("frd".to_string());
+            svc.hostname = None;
+            reg.services.push(svc);
+        });
+        assert!(result.is_err(), "invalid mutation must be refused");
+
+        let after = std::fs::read(state.registry_path()).expect("read after");
+        assert_eq!(after, before, "refused mutation must not reach disk");
+        assert!(Registry::load(&state).expect("load").services.is_empty());
     }
 }

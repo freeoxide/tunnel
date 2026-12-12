@@ -142,11 +142,11 @@ fn spawn_worker_full(
     // process_group(0) as well — std's setpgid would run first and make
     // setsid() fail with EPERM. Errors propagate so a failed detach is loud.
     unsafe {
-        // SAFETY: the closure only calls setsid() on its success path; a
-        // failed setsid returns Err and the spawn is refused.
+        // SAFETY: the closure only calls setsid, allocates no heap, and
+        // returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(|| {
             nix::unistd::setsid()
-                .map_err(|e| std::io::Error::other(format!("setsid failed: {e}")))
+                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
                 .map(|_| ())
         });
     }

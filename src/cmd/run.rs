@@ -88,7 +88,13 @@ async fn run_background(
         Ok(pair) => pair,
         Err(e) => {
             if let Some(b) = &bootstrap {
-                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
             }
             return Err(e);
         }
@@ -98,7 +104,7 @@ async fn run_background(
         && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
     {
         start::remove_reservation(&state, id);
-        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
         return Err(e);
     }
 
@@ -106,10 +112,26 @@ async fn run_background(
         Ok(pid) => pid,
         Err(e) => {
             start::remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    start::record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = start::record_worker_pid(&state, id, worker_pid) {
+        start::teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
     // Shared mtime-gated loop + one extra condition: cloudflared connects
     // lazily — the command must actually be listening.
@@ -129,10 +151,35 @@ async fn run_background(
             .ok();
         let snapshot: Option<Option<Service>> = if new_mtime != last_mtime {
             last_mtime = new_mtime;
-            Some(Registry::load(&state)?.find(&id.to_string()).cloned())
+            Some(match Registry::load(&state) {
+                Ok(reg) => reg.find(&id.to_string()).cloned(),
+                Err(e) => {
+                    start::teardown(&state, id, worker_pid, "registry read error").await;
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
+            })
         } else {
             if !proc::pid_alive(worker_pid) {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             None
         };
@@ -146,16 +193,39 @@ async fn run_background(
                 }
             }
             Some(Some(svc)) if !proc::pid_alive(svc.worker_pid) => {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             Some(None) => {
-                return fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                let result = fail_start(&state, &id, &name, worker_pid, command, origin_up).await;
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return result;
             }
             _ => {}
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
     start::teardown(&state, id, worker_pid, "URL timeout").await;
+    if let Some(b) = &bootstrap {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
     let reason = last_reason(&state, &name);
     if origin_up {
         bail!("timed out waiting for the tunnel URL{reason}")

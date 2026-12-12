@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Operator configuration parsed from the FT_CONFIG file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

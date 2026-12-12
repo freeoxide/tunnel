@@ -7,6 +7,7 @@ use tokio::process::{Child, Command};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessIdentity {
     Image(&'static str),
+    /// On Windows, `windows_image: Some` is image-only; `None` fails closed.
     CmdlineContains {
         unix_needle: String,
         windows_image: Option<&'static str>,
@@ -34,14 +35,15 @@ pub(crate) fn spawn_command_child(
 
     #[cfg(unix)]
     unsafe {
-        // SAFETY: own_process_group only calls setpgid(0, 0) on its success path.
+        // SAFETY: own_process_group only calls setpgid, allocates no heap, and
+        // returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(own_process_group);
     }
 
     #[cfg(target_os = "linux")]
     unsafe {
-        // SAFETY: parent_death_signal only issues prctl/getppid and returns
-        // Err on failure, so exec is refused rather than spawned without it.
+        // SAFETY: parent_death_signal only issues prctl/getppid syscalls, allocates
+        // no heap, and returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(parent_death_signal);
     }
 
@@ -54,24 +56,21 @@ pub(crate) fn spawn_command_child(
 #[cfg(unix)]
 fn own_process_group() -> Result<(), std::io::Error> {
     nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
-        .map_err(|e| std::io::Error::other(format!("setpgid failed: {e}")))
+        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
 }
 
 /// Request SIGKILL on parent death; refuse to exec if the parent is already
 /// gone (getppid()==1). `pub(crate)`: both pre-exec sites share this handler.
 #[cfg(target_os = "linux")]
 pub(crate) fn parent_death_signal() -> Result<(), std::io::Error> {
-    // SAFETY: prctl sets a kernel attribute on this pre-exec process; a
-    // failed prctl is surfaced — exec'ing without the death signal is the
-    // exact failure this hook must prevent.
+    // SAFETY: prctl/getppid are async-signal-safe syscalls with no heap
+    // allocation; a failed prctl is surfaced so exec is refused instead.
     unsafe {
         if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         if libc::getppid() == 1 {
-            return Err(std::io::Error::other(
-                "parent died before prctl(PR_SET_PDEATHSIG); refusing to exec",
-            ));
+            return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
         }
     }
     Ok(())
@@ -280,9 +279,13 @@ mod windows_proc {
                 image_path(pid).map(|p| p.ends_with(&want)).unwrap_or(false)
             }
             ProcessIdentity::CmdlineContains {
+                unix_needle,
                 windows_image: Some(img),
-                ..
-            } => !img.is_empty() && image_path(pid).map(|p| p.ends_with(img)).unwrap_or(false),
+            } => {
+                !unix_needle.is_empty()
+                    && !img.is_empty()
+                    && image_path(pid).map(|p| p.ends_with(img)).unwrap_or(false)
+            }
             ProcessIdentity::CmdlineContains {
                 windows_image: None,
                 ..

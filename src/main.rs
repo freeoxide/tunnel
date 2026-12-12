@@ -19,13 +19,11 @@ mod spawn;
 mod state;
 mod worker;
 
-use clap::Parser;
-
-use crate::cli::{Cli, Command};
+use crate::cli::Command;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let (cli, token_from_cli) = cmd::parse_cli_with_token_source();
 
     // The worker installs its own file subscriber; `try_init` no-ops if set.
     if !matches!(cli.command, Some(Command::RunWorker { .. })) {
@@ -37,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
             .try_init();
     }
 
-    if let Err(err) = cmd::run(cli).await {
+    if let Err(err) = cmd::run_with_token_source(cli, token_from_cli).await {
         eprintln!("{err}");
         std::process::exit(1);
     }

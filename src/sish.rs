@@ -90,8 +90,8 @@ pub fn spawn(profile: &ResolvedSish, spec: &TunnelSpec) -> Result<PreparedTunnel
         .stderr(std::process::Stdio::piped());
     #[cfg(target_os = "linux")]
     unsafe {
-        // SAFETY: parent_death_signal only issues prctl/getppid and returns
-        // Err on failure, so exec is refused rather than spawned without it.
+        // SAFETY: parent_death_signal only issues prctl/getppid syscalls, allocates
+        // no heap, and returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(crate::proc::parent_death_signal);
     }
     let child = cmd.spawn().context("failed to spawn ssh tunnel process")?;

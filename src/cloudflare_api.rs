@@ -56,12 +56,17 @@ impl HttpTransport for UreqTransport {
                 )
             })?;
             let status = resp.status().as_u16();
-            let text = resp.body_mut().read_to_string().map_err(|e| {
-                anyhow::anyhow!(
-                    "Cloudflare API request {method} {url} failed: {}",
-                    sanitize(&e.to_string(), &[api_token])
-                )
-            })?;
+            let text = resp
+                .body_mut()
+                .with_config()
+                .limit(2 * 1024 * 1024)
+                .read_to_string()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Cloudflare API request {method} {url} failed: {}",
+                        sanitize(&e.to_string(), &[api_token])
+                    )
+                })?;
             Ok::<HttpResponse, anyhow::Error>(HttpResponse { status, body: text })
         };
         match (method, body) {
@@ -136,11 +141,21 @@ pub(crate) struct CfResponse<T> {
     pub result: Option<T>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BootstrapOutput {
     pub tunnel_id: String,
     pub tunnel_token: String,
     pub dns_record_id: Option<String>,
+}
+
+impl std::fmt::Debug for BootstrapOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapOutput")
+            .field("tunnel_id", &self.tunnel_id)
+            .field("tunnel_token", &"[REDACTED]")
+            .field("dns_record_id", &self.dns_record_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +175,10 @@ struct DnsListRecord {
     id: String,
     #[serde(default)]
     content: Option<String>,
+    #[serde(rename = "type", default)]
+    r#type: String,
+    #[serde(default)]
+    proxied: bool,
 }
 
 pub fn api_token_from_env(env_name: &str) -> Result<String> {
@@ -178,6 +197,33 @@ fn normalize_base(base_url: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn ensure_api_base_url_allowed(base_url: &str) -> Result<()> {
+    if let Some(rest) = base_url.strip_prefix("https://") {
+        ensure!(
+            !rest.is_empty(),
+            "Cloudflare API base URL must not be empty"
+        );
+        return Ok(());
+    }
+    if let Some(rest) = base_url.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if let Some(end) = authority.find(']') {
+            authority[..=end]
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        let host = host.to_ascii_lowercase();
+        ensure!(
+            host == "127.0.0.1" || host == "localhost" || host == "::1",
+            "Cloudflare API base URL '{base_url}' must use https://; plain http:// is only allowed for loopback hosts"
+        );
+        return Ok(());
+    }
+    bail!("Cloudflare API base URL '{base_url}' must use https://")
 }
 
 fn endpoint(base_url: &str, path: &str) -> String {
@@ -314,6 +360,7 @@ pub fn bootstrap_tunnel(
     local_port: u16,
 ) -> Result<BootstrapOutput> {
     let base = normalize_base(base_url);
+    ensure_api_base_url_allowed(&base)?;
     let api_secrets = [api_token];
     let create_url = endpoint(&base, &format!("accounts/{account_id}/cfd_tunnel"));
     let create_body = json!({
@@ -433,17 +480,30 @@ pub fn bootstrap_tunnel(
             .and_then(|resp| require_result::<Vec<DnsListRecord>>(&resp, &secrets));
         match list_result {
             Ok(records) => {
-                if let Some(record) = records.iter().find(|r| {
+                let content_matches = |r: &DnsListRecord| {
                     r.content
                         .as_deref()
                         .map(|c| c.trim().trim_end_matches('.').eq_ignore_ascii_case(&target))
                         .unwrap_or(false)
+                };
+                if let Some(record) = records.iter().find(|r| {
+                    r.r#type.eq_ignore_ascii_case("CNAME") && content_matches(r) && r.proxied
                 }) {
                     return Ok(BootstrapOutput {
                         tunnel_id,
                         tunnel_token,
                         dns_record_id: Some(record.id.clone()),
                     });
+                }
+                if records.iter().any(|r| {
+                    r.r#type.eq_ignore_ascii_case("CNAME") && content_matches(r) && !r.proxied
+                }) {
+                    let e = anyhow::anyhow!(
+                        "hostname '{hostname}' DNS record points at {target} but is not proxied; refusing to publish a DNS-only record"
+                    );
+                    return Err(with_rollback(
+                        transport, &base, api_token, account_id, &tunnel_id, &secrets, e,
+                    ));
                 }
                 let e = anyhow::anyhow!(
                     "hostname '{hostname}' is already pointed at another target, not {target}"
@@ -479,6 +539,7 @@ pub fn delete_tunnel(
     tunnel_id: &str,
 ) -> Result<()> {
     let base = normalize_base(base_url);
+    ensure_api_base_url_allowed(&base)?;
     let secrets = [api_token];
     if let (Some(zone_id), Some(dns_record_id)) = (zone_id, dns_record_id) {
         let url = endpoint(
@@ -720,7 +781,9 @@ mod tests {
             envelope_ok(json!({"id": "tid-3", "token": "tok"})),
             envelope_ok(json!({})),
             envelope_err(400, 81053, "A record with those attributes already exists."),
-            envelope_ok(json!([{"id": "dns-existing", "content": "TID-3.CFARGOTUNNEL.COM"}])),
+            envelope_ok(
+                json!([{"id": "dns-existing", "type": "CNAME", "proxied": true, "content": "TID-3.CFARGOTUNNEL.COM"}]),
+            ),
         ]);
         let out = run_bootstrap(&transport).expect("bootstrap must adopt the dns record");
         assert_eq!(out.dns_record_id.as_deref(), Some("dns-existing"));
@@ -845,5 +908,77 @@ mod tests {
             "tid-1",
         )
         .expect("404 tunnel delete must be tolerated");
+    }
+
+    #[test]
+    fn bootstrap_rejects_a_dns_only_record_and_rolls_back() {
+        let transport = MockTransport::new(vec![
+            envelope_ok(json!({"id": "tid-dnsonly", "token": "tok"})),
+            envelope_ok(json!({})),
+            envelope_err(400, 81053, "already exists"),
+            envelope_ok(
+                json!([{"id": "dns-only", "type": "CNAME", "proxied": false, "content": "tid-dnsonly.cfargotunnel.com"}]),
+            ),
+            envelope_ok(json!({})),
+        ]);
+        let err = run_bootstrap(&transport).expect_err("a DNS-only record must not be adopted");
+        assert!(
+            format!("{err:#}").contains("not proxied"),
+            "refusal must name the proxied requirement: {err:#}"
+        );
+        let recorded = transport.recorded();
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-dnsonly")),
+            "rollback delete must fire: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn bootstrap_output_debug_redacts_the_tunnel_token() {
+        let out = BootstrapOutput {
+            tunnel_id: "tid-1".to_string(),
+            tunnel_token: "super-secret-token".to_string(),
+            dns_record_id: Some("dns-1".to_string()),
+        };
+        let rendered = format!("{out:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[test]
+    fn non_loopback_http_api_base_is_refused_before_any_request() {
+        let transport = MockTransport::new(vec![]);
+        let err = bootstrap_tunnel(
+            &transport,
+            "http://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            "zone1",
+            "ft-svc",
+            "app.example.com",
+            3000,
+        )
+        .expect_err("cleartext non-loopback API base must be refused");
+        assert!(format!("{err:#}").contains("https://"), "{err:#}");
+        assert!(
+            transport.recorded().is_empty(),
+            "no request may be sent over cleartext http"
+        );
+        let delete_err = delete_tunnel(
+            &transport,
+            "http://example.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            None,
+            None,
+            "tid-1",
+        )
+        .expect_err("cleartext delete must be refused too");
+        assert!(
+            format!("{delete_err:#}").contains("https://"),
+            "{delete_err:#}"
+        );
     }
 }

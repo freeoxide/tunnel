@@ -95,8 +95,7 @@ fn sanitize_proxy_name(name: &str) -> String {
     }
 }
 
-/// Render the frpc TOML config for one tunnel; `token` is never persisted
-/// beyond this document.
+/// Render the frpc TOML config for one tunnel; secrets stay in this private file, never argv or the registry.
 pub fn render_config(
     profile: &ResolvedFrp,
     spec: &TunnelSpec,
@@ -170,11 +169,20 @@ pub fn spawn(profile: &ResolvedFrp, spec: &TunnelSpec) -> Result<PreparedTunnel>
 }
 
 fn spawn_with(profile: &ResolvedFrp, spec: &TunnelSpec, binary: &Path) -> Result<PreparedTunnel> {
-    let token = profile
-        .token_env
-        .as_deref()
-        .and_then(|name| std::env::var(name).ok())
-        .filter(|value| !value.is_empty());
+    let token = match profile.token_env.as_deref() {
+        Some(env_name) => {
+            let value = std::env::var(env_name).unwrap_or_default();
+            if value.trim().is_empty() {
+                bail!(
+                    "frp profile '{}' requires environment variable '{}' to be set",
+                    profile.profile,
+                    env_name
+                );
+            }
+            Some(value)
+        }
+        None => None,
+    };
     let content = render_config(profile, spec, token)?;
     crate::fsutil::ensure_private_dir(&spec.service_dir)?;
     let joined = spec.service_dir.join("frpc.toml");
@@ -188,11 +196,17 @@ fn spawn_with(profile: &ResolvedFrp, spec: &TunnelSpec, binary: &Path) -> Result
         .stderr(std::process::Stdio::piped());
     #[cfg(target_os = "linux")]
     unsafe {
-        // SAFETY: parent_death_signal only issues prctl/getppid and returns
-        // Err on failure, so exec is refused rather than spawned without it.
+        // SAFETY: parent_death_signal only issues prctl/getppid syscalls, allocates
+        // no heap, and returns Err on failure so exec is refused rather than spawned without it.
         cmd.pre_exec(crate::proc::parent_death_signal);
     }
-    let child = cmd.spawn().context("failed to spawn frpc tunnel process")?;
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = std::fs::remove_file(&cfg_path);
+            return Err(e).context("failed to spawn frpc tunnel process");
+        }
+    };
     Ok(PreparedTunnel {
         child,
         ready_url: None,
@@ -367,11 +381,17 @@ mod tests {
             .expect("chmod fake frpc");
         let mut spec = spec();
         spec.service_dir = dir.path().join("svc");
+        let env_guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut profile = custom_profile();
         profile.token_env = Some("FT_FRPC_TEST_SPAWN_TOKEN".to_string());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held until the value is read and removed.
         unsafe { std::env::set_var("FT_FRPC_TEST_SPAWN_TOKEN", "spawn-token-value") };
         let mut prepared = spawn_with(&profile, &spec, &fake).expect("spawn frpc");
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held until the value is read and removed.
         unsafe { std::env::remove_var("FT_FRPC_TEST_SPAWN_TOKEN") };
+        drop(env_guard);
         let expected = std::path::absolute(spec.service_dir.join("frpc.toml")).expect("absolute");
         let cleanup = prepared.cleanup_paths.clone();
         let rendered = std::fs::read_to_string(&expected).unwrap_or_default();
@@ -387,5 +407,46 @@ mod tests {
             rendered.contains("token = \"spawn-token-value\""),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn spawn_with_token_env_configured_but_unset_fails_without_writing_config() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_FRPC_TEST_TOKEN_UNSET") };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = spec();
+        spec.service_dir = dir.path().join("svc");
+        let mut profile = custom_profile();
+        profile.token_env = Some("FT_FRPC_TEST_TOKEN_UNSET".to_string());
+        let err = match spawn_with(&profile, &spec, Path::new("/nonexistent/frpc")) {
+            Ok(_) => panic!("configured token_env must fail loudly when unset"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string()
+                .contains("requires environment variable 'FT_FRPC_TEST_TOKEN_UNSET'"),
+            "{err}"
+        );
+        assert!(
+            !spec.service_dir.join("frpc.toml").exists(),
+            "no frpc config may be written when the token env fails"
+        );
+
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("FT_FRPC_TEST_TOKEN_UNSET", "   ") };
+        let err = match spawn_with(&profile, &spec, Path::new("/nonexistent/frpc")) {
+            Ok(_) => panic!("whitespace-only token env must fail loudly"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("requires environment variable"),
+            "{err}"
+        );
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
+        unsafe { std::env::remove_var("FT_FRPC_TEST_TOKEN_UNSET") };
+        assert!(!spec.service_dir.join("frpc.toml").exists());
     }
 }

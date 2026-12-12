@@ -204,8 +204,8 @@ pub(crate) fn cloudflare_named_checks(config: &Config, services: &[Service]) -> 
                 )),
             }),
             Some(ProfileConfig::CloudflareNamed(profile)) => {
-                let token_set = std::env::var(&profile.api_token_env)
-                    .is_ok_and(|value| !value.trim().is_empty());
+                let token_set = std::env::var_os(&profile.api_token_env)
+                    .is_some_and(|value| !value.is_empty());
                 if token_set {
                     checks.push(Check {
                         name: format!("cloudflare-named {profile_name}"),
@@ -1261,8 +1261,6 @@ mod tests {
         );
     }
 
-    static DOCTOR_NAMED_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn named_doctor_service(hostname: &str) -> Service {
         let mut svc = service(ServiceKind::Static);
         svc.backend = TunnelBackendKind::CloudflareNamed;
@@ -1300,9 +1298,10 @@ mod tests {
 
     #[test]
     fn cloudflare_named_checks_warn_when_the_env_var_is_missing() {
-        let _guard = DOCTOR_NAMED_ENV_LOCK
+        let _guard = crate::config::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
         let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
         let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
@@ -1324,12 +1323,14 @@ mod tests {
 
     #[test]
     fn cloudflare_named_checks_never_print_the_env_var_value() {
-        let _guard = DOCTOR_NAMED_ENV_LOCK
+        let _guard = crate::config::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::set_var("FT_DOCTOR_NAMED_SET_B2", "super-secret-token-value") };
         let config = named_doctor_config("FT_DOCTOR_NAMED_SET_B2");
         let checks = cloudflare_named_checks(&config, &[named_doctor_service("app.example.com")]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_NAMED_SET_B2") };
         assert!(
             checks.iter().all(|check| check.status != CheckStatus::Fail),
@@ -1346,9 +1347,10 @@ mod tests {
 
     #[test]
     fn cloudflare_named_checks_warn_on_an_unanchored_service_hostname() {
-        let _guard = DOCTOR_NAMED_ENV_LOCK
+        let _guard = crate::config::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_NAMED_MISSING_A1") };
         let config = named_doctor_config("FT_DOCTOR_NAMED_MISSING_A1");
         let checks = cloudflare_named_checks(&config, &[named_doctor_service("evil.example.com")]);
@@ -1362,9 +1364,10 @@ mod tests {
 
     #[test]
     fn cloudflare_named_checks_emit_for_a_default_named_profile() {
-        let _guard = DOCTOR_NAMED_ENV_LOCK
+        let _guard = crate::config::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_NAMED_DEFAULT_C3") };
         let mut config = named_doctor_config("FT_DOCTOR_NAMED_DEFAULT_C3");
         config.default_backend = Some("work".to_string());
@@ -1452,6 +1455,10 @@ mod tests {
 
     #[test]
     fn sish_and_frp_checks_warn_when_the_frpc_token_env_is_unset() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_TEST_TOKEN_UNSET_9X7") };
         let cfg = doctor_config(
             None,
@@ -1474,6 +1481,10 @@ mod tests {
 
     #[test]
     fn sish_and_frp_checks_accept_a_set_token_env_without_printing_its_value() {
+        let _guard = crate::config::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::set_var("FT_DOCTOR_TEST_TOKEN_SET_9X7", "doctor-secret-value-xyz") };
         let cfg = doctor_config(
             None,
@@ -1483,6 +1494,7 @@ mod tests {
             )],
         );
         let checks = sish_and_frp_checks(&cfg, &[]);
+        // SAFETY: env mutation is serialized by TEST_ENV_LOCK, held for this whole test.
         unsafe { std::env::remove_var("FT_DOCTOR_TEST_TOKEN_SET_9X7") };
         let token = find(&checks, "frp token_env frd");
         assert_eq!(token.status, CheckStatus::Ok);

@@ -59,7 +59,7 @@ fn confirm_sensitive(dir: &Path, yes: bool) -> Result<()> {
     }
     use std::io::{IsTerminal, Write};
     eprintln!(
-        "[!] Publishing '{}' to the PUBLIC internet via a Cloudflare Quick Tunnel.",
+        "[!] Publishing '{}' to the PUBLIC internet via a public tunnel.",
         dir.display()
     );
     eprintln!("    Anyone with the URL can read its contents. Dotfiles are refused by default.");
@@ -207,7 +207,13 @@ async fn run_background(
         Ok(pair) => pair,
         Err(e) => {
             if let Some(b) = &bootstrap {
-                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
             }
             return Err(e);
         }
@@ -217,7 +223,7 @@ async fn run_background(
         && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
     {
         remove_reservation(&state, id);
-        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
         return Err(e);
     }
 
@@ -225,12 +231,34 @@ async fn run_background(
         Ok(pid) => pid,
         Err(e) => {
             remove_reservation(&state, id);
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
-    record_worker_pid(&state, id, worker_pid)?;
+    if let Err(e) = record_worker_pid(&state, id, worker_pid) {
+        teardown(&state, id, worker_pid, "worker pid record").await;
+        if let Some(b) = &bootstrap {
+            crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b)
+                .await;
+        }
+        return Err(e);
+    }
 
-    poll_for_url(&state, id, &name, worker_pid).await
+    let result = poll_for_url(&state, id, &name, worker_pid).await;
+    if result.is_err()
+        && let Some(b) = &bootstrap
+    {
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
+    }
+    result
 }
 
 /// Reserve name, id, and entry atomically under the registry lock — shared
@@ -263,6 +291,19 @@ pub(crate) fn reserve_entry(
         let service_dir = state.ensure_service_dir(&name)?;
         let id = reg.allocate_id();
         let resolved = crate::backend::resolve_backend(backend_args, config, &name, id)?;
+        if let Some(b) = &bootstrap
+            && let Some(profile) = resolved.profile()
+            && let Some(hostname) = resolved.hostname()
+        {
+            reg.upsert_remote_tunnel(crate::model::RemoteTunnel {
+                name: name.clone(),
+                profile: profile.to_string(),
+                hostname: hostname.to_string(),
+                cf_tunnel_id: b.tunnel_id.clone(),
+                cf_zone_id: b.zone_id.clone(),
+                cf_dns_record_id: b.dns_record_id.clone(),
+            });
+        }
         reg.services.push(Service {
             id,
             name: name.clone(),
@@ -589,7 +630,13 @@ async fn run_foreground_inner(
         Ok(pair) => pair,
         Err(e) => {
             if let Some(b) = &bootstrap {
-                crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &provisional,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
             }
             return Err(e);
         }
@@ -600,13 +647,27 @@ async fn run_foreground_inner(
     if let Some(b) = &bootstrap
         && let Err(e) = crate::backend::write_cloudflare_token(&state, &name, &b.tunnel_token)
     {
-        crate::backend::rollback_named_bootstrap(&resolved_bootstrap, b).await;
+        crate::backend::cleanup_failed_named_bootstrap(&state, &name, &resolved_bootstrap, b).await;
         return Err(e);
     }
 
     #[cfg(unix)]
-    let mut sig_term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("installing SIGTERM handler")?;
+    let mut sig_term =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(handler) => handler,
+            Err(e) => {
+                if let Some(b) = &bootstrap {
+                    crate::backend::cleanup_failed_named_bootstrap(
+                        &state,
+                        &name,
+                        &resolved_bootstrap,
+                        b,
+                    )
+                    .await;
+                }
+                return Err(e).context("installing SIGTERM handler");
+            }
+        };
 
     let mut server_handle = dir.map(|dir| {
         let router = static_server::router_with(dir.to_path_buf(), static_flags.clone());
@@ -622,18 +683,50 @@ async fn run_foreground_inner(
     let command_writer = match command {
         Some(_) => {
             let command_log = state.worker_log(&name);
-            Some(Arc::new(Mutex::new(
-                crate::fsutil::open_private_append_async(&command_log)
-                    .await
-                    .with_context(|| format!("opening worker log {}", command_log.display()))?,
-            )))
+            let log_file = match crate::fsutil::open_private_append_async(&command_log).await {
+                Ok(file) => file,
+                Err(e) => {
+                    if let Some(server) = server_handle.as_mut() {
+                        server.abort();
+                    }
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e)
+                        .with_context(|| format!("opening worker log {}", command_log.display()));
+                }
+            };
+            Some(Arc::new(Mutex::new(log_file)))
         }
         None => None,
     };
 
     let (command_pid, mut command_monitor, command_out) = match command {
         Some(cmd) => {
-            let mut child = crate::proc::spawn_command_child(cmd, port)?;
+            let mut child = match crate::proc::spawn_command_child(cmd, port) {
+                Ok(child) => child,
+                Err(e) => {
+                    if let Some(server) = server_handle.as_mut() {
+                        server.abort();
+                    }
+                    if let Some(b) = &bootstrap {
+                        crate::backend::cleanup_failed_named_bootstrap(
+                            &state,
+                            &name,
+                            &resolved_bootstrap,
+                            b,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
+            };
             let pid = child.id();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -673,7 +766,25 @@ async fn run_foreground_inner(
         }
     }
 
-    let resolved = crate::backend::resolve_backend(&backend_args, &config, &name, id)?;
+    let resolved = match crate::backend::resolve_backend(&backend_args, &config, &name, id) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            if let Some(server) = server_handle.as_mut() {
+                server.abort();
+            }
+            crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
+            return Err(e);
+        }
+    };
     let spec = TunnelSpec {
         service_id: id,
         name: name.clone(),
@@ -698,6 +809,15 @@ async fn run_foreground_inner(
                 server.abort();
             }
             crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
+            if let Some(b) = &bootstrap {
+                crate::backend::cleanup_failed_named_bootstrap(
+                    &state,
+                    &name,
+                    &resolved_bootstrap,
+                    b,
+                )
+                .await;
+            }
             return Err(e);
         }
     };
@@ -744,7 +864,7 @@ async fn run_foreground_inner(
     };
 
     session
-        .shutdown(matches!(exit_reason, ReaderExit::Signal))
+        .shutdown(foreground_shutdown_should_signal(&exit_reason))
         .await;
 
     crate::proc::shutdown_child_command(command_pid, &mut command_monitor).await;
@@ -781,6 +901,10 @@ enum ReaderExit {
     ChildExited,
     CommandExited,
     Signal,
+}
+
+fn foreground_shutdown_should_signal(exit_reason: &ReaderExit) -> bool {
+    matches!(exit_reason, ReaderExit::Signal | ReaderExit::CommandExited)
 }
 
 async fn drain_to_log<R>(reader: BufReader<R>, log_writer: Arc<tokio::sync::Mutex<tokio::fs::File>>)
@@ -1032,5 +1156,18 @@ mod tests {
             !entry_present(&state, id),
             "a failed spawn must leave no ghost reservation"
         );
+    }
+
+    #[test]
+    fn foreground_shutdown_signals_on_signal_and_command_exit_only() {
+        assert!(super::foreground_shutdown_should_signal(
+            &super::ReaderExit::Signal
+        ));
+        assert!(super::foreground_shutdown_should_signal(
+            &super::ReaderExit::CommandExited
+        ));
+        assert!(!super::foreground_shutdown_should_signal(
+            &super::ReaderExit::ChildExited
+        ));
     }
 }
