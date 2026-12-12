@@ -2533,6 +2533,27 @@ fn open_refuses_a_tampered_public_url() {
 }
 
 #[test]
+fn open_refuses_tampered_trycloudflare_bypass_urls() {
+    for tampered in [
+        "https://evil.com#.trycloudflare.com",
+        "https://evil.com\\.trycloudflare.com",
+    ] {
+        let dir = TempDir::new().unwrap();
+        seed_registry(dir.path(), &registry_json(4_000_000, false, Some(tampered)));
+        let (ok, out) = run_ft(dir.path(), &["open", "seed-svc"]);
+        assert!(!ok, "tampered {tampered} must fail `ft open`, got: {out}");
+        assert!(
+            out.contains("malformed public URL"),
+            "expected the malformed-URL refusal for {tampered}, got: {out}"
+        );
+        assert!(
+            !out.contains("evil.com"),
+            "the tampered URL must never be printed as opened, got: {out}"
+        );
+    }
+}
+
+#[test]
 fn logs_prints_each_tail_with_the_missing_notice_and_follows_appends() {
     use std::io::BufRead;
 

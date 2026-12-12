@@ -199,7 +199,29 @@ fn normalize_base(base_url: &str) -> String {
     }
 }
 
+fn is_loopback_http_authority(authority: &str) -> bool {
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if authority == host {
+            return true;
+        }
+        if let Some(port) = authority
+            .strip_prefix(host)
+            .and_then(|rest| rest.strip_prefix(':'))
+            && !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn ensure_api_base_url_allowed(base_url: &str) -> Result<()> {
+    ensure!(
+        base_url.bytes().all(|b| b.is_ascii_graphic()) && !base_url.contains(['@', '?', '#', '\\']),
+        "Cloudflare API base URL '{base_url}' is invalid; it must use https:// without '@', '?', '#', '\\', whitespace, control or non-ASCII characters"
+    );
     if let Some(rest) = base_url.strip_prefix("https://") {
         ensure!(
             !rest.is_empty(),
@@ -209,16 +231,8 @@ fn ensure_api_base_url_allowed(base_url: &str) -> Result<()> {
     }
     if let Some(rest) = base_url.strip_prefix("http://") {
         let authority = rest.split('/').next().unwrap_or("");
-        let host = if let Some(end) = authority.find(']') {
-            authority[..=end]
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-        } else {
-            authority.split(':').next().unwrap_or("")
-        };
-        let host = host.to_ascii_lowercase();
         ensure!(
-            host == "127.0.0.1" || host == "localhost" || host == "::1",
+            is_loopback_http_authority(authority),
             "Cloudflare API base URL '{base_url}' must use https://; plain http:// is only allowed for loopback hosts"
         );
         return Ok(());
@@ -980,5 +994,56 @@ mod tests {
             format!("{delete_err:#}").contains("https://"),
             "{delete_err:#}"
         );
+    }
+
+    #[test]
+    fn api_base_url_rejects_authority_bypasses() {
+        for url in [
+            "http://127.0.0.1:x@attacker.example/client/v4",
+            "http://localhost:80@attacker.example/client/v4",
+            "http://127.0.0.1@attacker.example/client/v4",
+            "http://[::1]@attacker.example/client/v4",
+            "http://127.0.0.1.evil.example/",
+            "http://evil.example/127.0.0.1",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:123456",
+            "http://127.0.0.1:80@127.0.0.2",
+            "http://127.0.0.1\\@evil.example",
+            "http://[::1]x",
+            "http://localhost./",
+            "HTTP://127.0.0.1",
+            "https://api.cloudflare.com@evil.example/client/v4",
+            "https://api.cloudflare.com/client/v4#frag",
+            "https://api.cloudflare.com/client/v4?x=1",
+            "https://api.cloudflare.com\\@evil.example",
+            "https://api.cloudflare.com/clïent/v4",
+            "http://127.0.0.1:/client/v4",
+            "http://[::1]:",
+        ] {
+            let err = ensure_api_base_url_allowed(url)
+                .expect_err(&format!("bypass must be rejected: {url}"));
+            assert!(
+                format!("{err:#}").contains("https://"),
+                "rejection for {url} must name https://: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn api_base_url_accepts_loopback_http_and_https() {
+        for url in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8787/client/v4",
+            "http://localhost",
+            "http://localhost:8080/client/v4",
+            "http://[::1]",
+            "http://[::1]:8080/client/v4",
+            "https://api.cloudflare.com/client/v4",
+        ] {
+            assert!(
+                ensure_api_base_url_allowed(url).is_ok(),
+                "valid base url must be accepted: {url}"
+            );
+        }
     }
 }

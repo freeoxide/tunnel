@@ -27,7 +27,7 @@ pub fn ensure_installed() -> Result<PathBuf> {
 }
 
 /// Extract the first Quick Tunnel URL from a line: scans `https://` left to
-/// right; the first host ending in `.trycloudflare.com` wins (earlier
+/// right; the first candidate passing [`is_tunnel_url`] wins (earlier
 /// non-tunnel URLs such as doc links are skipped).
 pub fn extract_url(text: &str) -> Option<String> {
     let mut search_from = 0;
@@ -36,11 +36,7 @@ pub fn extract_url(text: &str) -> Option<String> {
         let rest = &text[start..];
         let url = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
         let url = url.trim_end_matches(['.', ')', ',', ';', '"', '\'']);
-        let host = url
-            .strip_prefix("https://")
-            .map(|s| s.split(['/', '?']).next().unwrap_or(""))
-            .unwrap_or("");
-        if host.ends_with(".trycloudflare.com") {
+        if is_tunnel_url(url) {
             return Some(url.to_string());
         }
         search_from = start + "https://".len();
@@ -49,13 +45,24 @@ pub fn extract_url(text: &str) -> Option<String> {
 }
 
 /// Re-validates a stored `public_url` (user-editable registry.json) before
-/// the browser launcher sees it: https + host ending in .trycloudflare.com.
+/// the browser launcher sees it: lowercase `https://`, exactly one lowercase
+/// label under `.trycloudflare.com`, visible ASCII with no `\`, `#`, `@`.
 pub fn is_tunnel_url(url: &str) -> bool {
+    if !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains(['\\', '#', '@']) {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    !host.is_empty() && host.ends_with(".trycloudflare.com")
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let Some(label) = authority.strip_suffix(".trycloudflare.com") else {
+        return false;
+    };
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Spawn a Quick Tunnel pointing at the local server; stdout/stderr piped —
@@ -248,6 +255,73 @@ mod tests {
             let expected = format!("https://{slug}.trycloudflare.com");
             let got = extract_url(&line);
             prop_assert_eq!(got.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    fn authority_bypass_urls() -> [&'static str; 17] {
+        [
+            "https://evil.com#.trycloudflare.com",
+            "https://evil.com\\.trycloudflare.com",
+            "https://.trycloudflare.com",
+            "https://evil.com@x.trycloudflare.com",
+            "https://x.trycloudflare.com:443@evil.com",
+            "https://x.trycloudflare.com:8080",
+            "https://a.b.trycloudflare.com",
+            "https://X.TryCloudflare.com",
+            "https://x.TryCloudflare.com",
+            "https://x..trycloudflare.com",
+            "https://trycloudflare.com",
+            "https://x_y.trycloudflare.com",
+            "https://x.trycloudflare.com:443/path",
+            "https://x.trycloudflare.com/path#frag",
+            "https://x.trycloudflare.com/path@frag",
+            "https://x.trycloudflare.com\\path",
+            "https://x.trycloudflare.com/päth",
+        ]
+    }
+
+    #[test]
+    fn is_tunnel_url_rejects_authority_bypasses() {
+        for url in authority_bypass_urls() {
+            assert!(!is_tunnel_url(url), "bypass must be rejected: {url}");
+        }
+        for url in [
+            "https://x.trycloudflare.com/pa th",
+            "https://x.trycloudflare.com/pa\tth",
+            " https://x.trycloudflare.com",
+            "https://x.trycloudflare.com.",
+            "HTTPS://x.trycloudflare.com",
+        ] {
+            assert!(!is_tunnel_url(url), "invalid url must be rejected: {url:?}");
+        }
+    }
+
+    #[test]
+    fn is_tunnel_url_accepts_single_label_tunnel_urls() {
+        assert!(is_tunnel_url("https://abc-def-123.trycloudflare.com"));
+        assert!(is_tunnel_url(
+            "https://abc-def-123.trycloudflare.com/path?x=1"
+        ));
+        assert!(is_tunnel_url("https://a.trycloudflare.com"));
+    }
+
+    #[test]
+    fn extract_url_rejects_authority_bypasses() {
+        for url in authority_bypass_urls() {
+            let line = format!("tunnel: {url} end");
+            assert_eq!(extract_url(&line), None, "bypass must yield None: {url}");
+        }
+    }
+
+    #[test]
+    fn extract_url_skips_a_bypass_to_a_genuine_tunnel_url() {
+        for url in authority_bypass_urls() {
+            let line = format!("bad {url} good https://real-one.trycloudflare.com/path?x=1");
+            assert_eq!(
+                extract_url(&line).as_deref(),
+                Some("https://real-one.trycloudflare.com/path?x=1"),
+                "genuine url after bypass {url} must win"
+            );
         }
     }
 }
