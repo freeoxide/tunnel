@@ -450,9 +450,13 @@ fn with_dns_rollback(
     }
     let original_text = sanitize(&format!("{original:#}"), secrets);
     if failures.is_empty() {
-        anyhow::anyhow!(
-            "{original_text} (rolled back the DNS step for {hostname} and tunnel {tunnel_id})"
-        )
+        if ids_to_delete.is_empty() {
+            anyhow::anyhow!("{original_text} (rolled back tunnel {tunnel_id})")
+        } else {
+            anyhow::anyhow!(
+                "{original_text} (rolled back the DNS step for {hostname} and tunnel {tunnel_id})"
+            )
+        }
     } else {
         anyhow::anyhow!(
             "{original_text} (rollback failed for tunnel {tunnel_id}: {}; a DNS record pointing at {target} and/or the tunnel may have been left behind; delete it manually)",
@@ -1071,11 +1075,16 @@ mod tests {
                 json!([{"id": "dns-only", "type": "CNAME", "proxied": false, "content": "tid-dnsonly.cfargotunnel.com"}]),
             ),
             envelope_ok(json!({})),
+            envelope_ok(json!({})),
         ]);
         let err = run_bootstrap(&transport).expect_err("a DNS-only record must not be adopted");
         assert!(
             format!("{err:#}").contains("not proxied"),
             "refusal must name the proxied requirement: {err:#}"
+        );
+        assert!(
+            !format!("{err:#}").contains("rollback failed"),
+            "rollback must succeed: {err:#}"
         );
         let recorded = transport.recorded();
         assert!(
@@ -1242,6 +1251,45 @@ mod tests {
                 .any(|r| r.method == "DELETE" && r.url.ends_with("/cfd_tunnel/tid-rollbackfail")),
             "tunnel rollback must still be attempted after a DNS list failure: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn with_dns_rollback_wording_mentions_dns_only_when_ids_were_deleted() {
+        let transport = MockTransport::new(vec![envelope_ok(json!({}))]);
+        let err = with_dns_rollback(
+            &transport,
+            "https://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            "zone1",
+            "app.example.com",
+            "tid-no-dns",
+            &["api-secret-token"],
+            Some(&[]),
+            anyhow::anyhow!("already pointed at another target"),
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("rolled back tunnel tid-no-dns"), "{text}");
+        assert!(!text.contains("DNS"), "{text}");
+        assert!(!text.contains("rollback failed"), "{text}");
+
+        let transport = MockTransport::new(vec![envelope_ok(json!({})), envelope_ok(json!({}))]);
+        let err = with_dns_rollback(
+            &transport,
+            "https://api.cloudflare.com/client/v4",
+            "api-secret-token",
+            "acc1",
+            "zone1",
+            "app.example.com",
+            "tid-with-dns",
+            &["api-secret-token"],
+            Some(&["dns-1".to_string()]),
+            anyhow::anyhow!("not proxied"),
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("DNS"), "{text}");
+        assert!(text.contains("tid-with-dns"), "{text}");
+        assert!(!text.contains("rollback failed"), "{text}");
     }
 
     #[test]

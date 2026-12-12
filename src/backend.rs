@@ -258,149 +258,6 @@ pub(crate) async fn cleanup_failed_named_bootstrap(
     }
 }
 
-#[cfg(test)]
-mod cfboot_rollback_ledger_tests {
-    use super::*;
-
-    fn cfboot_resolved() -> ResolvedBackend {
-        ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
-            profile: "work".to_string(),
-            account_id: "acc1".to_string(),
-            zone_id: "zone1".to_string(),
-            hostname: "app.example.com".to_string(),
-            allowed_hostnames: Vec::new(),
-            api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
-            api_base_url: None,
-            cf_tunnel_id: None,
-        })
-    }
-
-    fn cfboot_bootstrap() -> NamedBootstrap {
-        NamedBootstrap {
-            tunnel_id: "tid-1".to_string(),
-            zone_id: "zone1".to_string(),
-            dns_record_id: Some("dns-1".to_string()),
-            tunnel_token: "secret".to_string(),
-        }
-    }
-
-    fn cfboot_service(name: &str, tunnel_id: Option<&str>) -> Service {
-        Service {
-            id: 1,
-            name: name.to_string(),
-            kind: crate::model::ServiceKind::Proxy,
-            dir: None,
-            port: 3000,
-            local_url: "http://127.0.0.1:3000".to_string(),
-            public_url: None,
-            worker_pid: 0,
-            tunnel_pid: None,
-            command_pid: None,
-            static_flags: crate::model::StaticFlags::default(),
-            created_at: crate::model::now_utc(),
-            state_dir: PathBuf::from("/tmp/state"),
-            foreground: false,
-            backend: TunnelBackendKind::CloudflareNamed,
-            profile: Some("work".to_string()),
-            hostname: Some("app.example.com".to_string()),
-            subdomain: None,
-            cf_tunnel_id: tunnel_id.map(str::to_string),
-            cf_zone_id: Some("zone1".to_string()),
-            cf_dns_record_id: Some("dns-1".to_string()),
-        }
-    }
-
-    #[test]
-    fn failed_rollback_inserts_a_ledger_row_when_none_was_reserved() {
-        let mut reg = Registry::default();
-        let remove_files = apply_rollback_ledger_decision(
-            &mut reg,
-            "app",
-            &cfboot_resolved(),
-            &cfboot_bootstrap(),
-            false,
-        );
-        assert!(remove_files);
-        assert_eq!(reg.tunnels.len(), 1);
-        let row = &reg.tunnels[0];
-        assert_eq!(row.name, "app");
-        assert_eq!(row.profile, "work");
-        assert_eq!(row.hostname, "app.example.com");
-        assert_eq!(row.cf_tunnel_id, "tid-1");
-        assert_eq!(row.cf_zone_id, "zone1");
-        assert_eq!(row.cf_dns_record_id.as_deref(), Some("dns-1"));
-    }
-
-    #[test]
-    fn failed_rollback_keeps_the_existing_row_for_the_same_tunnel() {
-        let mut reg = Registry::default();
-        reg.tunnels.push(crate::model::RemoteTunnel {
-            name: "app".to_string(),
-            profile: "work".to_string(),
-            hostname: "app.example.com".to_string(),
-            cf_tunnel_id: "tid-1".to_string(),
-            cf_zone_id: "zone-old".to_string(),
-            cf_dns_record_id: Some("dns-old".to_string()),
-        });
-        let remove_files = apply_rollback_ledger_decision(
-            &mut reg,
-            "app",
-            &cfboot_resolved(),
-            &cfboot_bootstrap(),
-            false,
-        );
-        assert!(remove_files);
-        assert_eq!(reg.tunnels.len(), 1);
-        assert_eq!(reg.tunnels[0].cf_zone_id, "zone-old");
-        assert_eq!(reg.tunnels[0].cf_dns_record_id.as_deref(), Some("dns-old"));
-    }
-
-    #[test]
-    fn successful_rollback_removes_only_the_matching_row() {
-        let mut reg = Registry::default();
-        for tunnel_id in ["tid-1", "tid-2"] {
-            reg.tunnels.push(crate::model::RemoteTunnel {
-                name: "app".to_string(),
-                profile: "work".to_string(),
-                hostname: "app.example.com".to_string(),
-                cf_tunnel_id: tunnel_id.to_string(),
-                cf_zone_id: "zone1".to_string(),
-                cf_dns_record_id: Some("dns-1".to_string()),
-            });
-        }
-        let remove_files = apply_rollback_ledger_decision(
-            &mut reg,
-            "app",
-            &cfboot_resolved(),
-            &cfboot_bootstrap(),
-            true,
-        );
-        assert!(remove_files);
-        let ids: Vec<&str> = reg
-            .tunnels
-            .iter()
-            .map(|tunnel| tunnel.cf_tunnel_id.as_str())
-            .collect();
-        assert_eq!(ids, ["tid-2"]);
-    }
-
-    #[test]
-    fn failed_rollback_keeps_files_owned_by_a_newer_same_name_service() {
-        let mut reg = Registry::default();
-        reg.services.push(cfboot_service("app", Some("tid-2")));
-        let remove_files = apply_rollback_ledger_decision(
-            &mut reg,
-            "app",
-            &cfboot_resolved(),
-            &cfboot_bootstrap(),
-            false,
-        );
-        assert!(!remove_files);
-        assert_eq!(reg.tunnels.len(), 1);
-        assert_eq!(reg.tunnels[0].cf_tunnel_id, "tid-1");
-    }
-}
-
 pub(crate) fn write_cloudflare_token(state: &StateDir, name: &str, token: &str) -> Result<PathBuf> {
     let token = token.trim();
     ensure!(
@@ -2027,5 +1884,143 @@ mod tests {
             .expect("a legacy custom-domains row must still re-resolve");
         assert_eq!(resolved.hostname(), Some("app.example.com"));
         assert_eq!(resolved.subdomain(), None);
+    }
+
+    fn cfboot_resolved() -> ResolvedBackend {
+        ResolvedBackend::CloudflareNamed(ResolvedCloudflareNamed {
+            profile: "work".to_string(),
+            account_id: "acc1".to_string(),
+            zone_id: "zone1".to_string(),
+            hostname: "app.example.com".to_string(),
+            allowed_hostnames: Vec::new(),
+            api_token_env: "FT_CLOUDFLARE_TOKEN".to_string(),
+            api_base_url: None,
+            cf_tunnel_id: None,
+        })
+    }
+
+    fn cfboot_bootstrap() -> NamedBootstrap {
+        NamedBootstrap {
+            tunnel_id: "tid-1".to_string(),
+            zone_id: "zone1".to_string(),
+            dns_record_id: Some("dns-1".to_string()),
+            tunnel_token: "secret".to_string(),
+        }
+    }
+
+    fn cfboot_service(name: &str, tunnel_id: Option<&str>) -> Service {
+        Service {
+            id: 1,
+            name: name.to_string(),
+            kind: crate::model::ServiceKind::Proxy,
+            dir: None,
+            port: 3000,
+            local_url: "http://127.0.0.1:3000".to_string(),
+            public_url: None,
+            worker_pid: 0,
+            tunnel_pid: None,
+            command_pid: None,
+            static_flags: crate::model::StaticFlags::default(),
+            created_at: crate::model::now_utc(),
+            state_dir: PathBuf::from("/tmp/state"),
+            foreground: false,
+            backend: TunnelBackendKind::CloudflareNamed,
+            profile: Some("work".to_string()),
+            hostname: Some("app.example.com".to_string()),
+            subdomain: None,
+            cf_tunnel_id: tunnel_id.map(str::to_string),
+            cf_zone_id: Some("zone1".to_string()),
+            cf_dns_record_id: Some("dns-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn failed_rollback_inserts_a_ledger_row_when_none_was_reserved() {
+        let mut reg = Registry::default();
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        let row = &reg.tunnels[0];
+        assert_eq!(row.name, "app");
+        assert_eq!(row.profile, "work");
+        assert_eq!(row.hostname, "app.example.com");
+        assert_eq!(row.cf_tunnel_id, "tid-1");
+        assert_eq!(row.cf_zone_id, "zone1");
+        assert_eq!(row.cf_dns_record_id.as_deref(), Some("dns-1"));
+    }
+
+    #[test]
+    fn failed_rollback_keeps_the_existing_row_for_the_same_tunnel() {
+        let mut reg = Registry::default();
+        reg.tunnels.push(crate::model::RemoteTunnel {
+            name: "app".to_string(),
+            profile: "work".to_string(),
+            hostname: "app.example.com".to_string(),
+            cf_tunnel_id: "tid-1".to_string(),
+            cf_zone_id: "zone-old".to_string(),
+            cf_dns_record_id: Some("dns-old".to_string()),
+        });
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        assert_eq!(reg.tunnels[0].cf_zone_id, "zone-old");
+        assert_eq!(reg.tunnels[0].cf_dns_record_id.as_deref(), Some("dns-old"));
+    }
+
+    #[test]
+    fn successful_rollback_removes_only_the_matching_row() {
+        let mut reg = Registry::default();
+        for tunnel_id in ["tid-1", "tid-2"] {
+            reg.tunnels.push(crate::model::RemoteTunnel {
+                name: "app".to_string(),
+                profile: "work".to_string(),
+                hostname: "app.example.com".to_string(),
+                cf_tunnel_id: tunnel_id.to_string(),
+                cf_zone_id: "zone1".to_string(),
+                cf_dns_record_id: Some("dns-1".to_string()),
+            });
+        }
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            true,
+        );
+        assert!(remove_files);
+        let ids: Vec<&str> = reg
+            .tunnels
+            .iter()
+            .map(|tunnel| tunnel.cf_tunnel_id.as_str())
+            .collect();
+        assert_eq!(ids, ["tid-2"]);
+    }
+
+    #[test]
+    fn failed_rollback_keeps_files_owned_by_a_newer_same_name_service() {
+        let mut reg = Registry::default();
+        reg.services.push(cfboot_service("app", Some("tid-2")));
+        let remove_files = apply_rollback_ledger_decision(
+            &mut reg,
+            "app",
+            &cfboot_resolved(),
+            &cfboot_bootstrap(),
+            false,
+        );
+        assert!(!remove_files);
+        assert_eq!(reg.tunnels.len(), 1);
+        assert_eq!(reg.tunnels[0].cf_tunnel_id, "tid-1");
     }
 }
