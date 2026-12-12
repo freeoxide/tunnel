@@ -39,6 +39,8 @@ harness = false
 name = "registry_cycle"
 harness = false
 
+# `codegen-units = 1` + thin LTO remove build-to-build codegen variance so
+# bench numbers compare like-for-like across builds of the same code.
 [profile.bench]
 lto = "thin"
 codegen-units = 1

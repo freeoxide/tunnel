@@ -17,8 +17,8 @@ pub struct Cli {
     pub command: Option<Command>,
 
     /// Directory to expose when no subcommand is given (the implicit START). A
-    /// first token matching no known subcommand name falls through to this
-    /// positional, so `ft ./site` works.
+    /// first token matching no known subcommand falls through here (`ft ./site`
+    /// works); a dir named like a subcommand needs `./` (`ft ./proxy`).
     pub dir: Option<PathBuf>,
 
     /// Explicit service name. Defaults to a generated, unique name.

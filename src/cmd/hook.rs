@@ -1,7 +1,3 @@
-//! The HOOK command: an ft-owned webhook receiver/inspector origin (see
-//! `hook_server`) behind a Quick Tunnel; the port is ft's own and must be
-//! free. Keep the foreground teardown order in sync with start's.
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -210,6 +206,7 @@ async fn run_foreground(port: u16, name: Option<String>, keep: u16) -> Result<()
         }
     };
 
+    // Keep this foreground teardown order in sync with start's.
     if matches!(exit_reason, ReaderExit::Signal) {
         cloudflared::shutdown(tunnel_pid, &mut child).await;
     }

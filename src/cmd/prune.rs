@@ -1,7 +1,3 @@
-//! The `prune` command: reconcile the registry with reality — remove entries
-//! whose worker no longer exists and best-effort reap an orphaned cloudflared
-//! (PDEATHSIG does not survive a host reboot); in-grace pid-0 entries are kept.
-
 use crate::error::Result;
 use crate::model::Registry;
 use crate::proc;

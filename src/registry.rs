@@ -31,6 +31,8 @@ fn acquire_lock(state: &StateDir) -> Result<RegistryLock> {
         .with_context(|| format!("opening registry lock {}", path.display()))?;
     file.lock_exclusive()
         .with_context(|| format!("locking registry {}", path.display()))?;
+    // Remove leftover tmp HERE (under the lock), not on unlocked loads: a
+    // read-only command must never delete a writer's in-flight temp.
     let _ = std::fs::remove_file(state.registry_path().with_extension("json.tmp"));
     Ok(RegistryLock(file))
 }

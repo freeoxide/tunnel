@@ -1,7 +1,3 @@
-//! The RUN command: `ft run --port <p> -- <command>` spawns the command,
-//! waits for it to listen, then registers a worker owning BOTH the command
-//! child and the tunnel; on timeout everything is torn down, nothing stays.
-
 use std::ffi::OsString;
 use std::time::Instant;
 

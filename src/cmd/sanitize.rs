@@ -1,7 +1,3 @@
-//! The `sanitize` command: remove every dangling service (stale entries,
-//! zombie upstreams). Probes run before the registry lock; hits re-verified
-//! under it (id AND worker_pid); signals sent outside it. Foreground never killed.
-
 use std::time::Duration;
 
 use crate::cmd::doctor::origin_alive_async;
@@ -151,8 +147,9 @@ async fn judge(services: &[Service]) -> (Vec<Judgment>, Vec<String>) {
     (candidates, skipped_foreground)
 }
 
-/// Remove every dangling service (stale + zombie-upstream); see the module
-/// docs for the probe/re-verify/signal safety contract. Exits 0 whenever it ran.
+/// Remove every dangling service (stale + zombie-upstream); probes run
+/// before the registry lock, hits are re-verified under it (id+worker_pid),
+/// signals sent outside it; foreground never killed. Exits 0 whenever it ran.
 pub async fn run() -> Result<()> {
     let state = StateDir::new()?;
 

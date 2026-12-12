@@ -1,7 +1,3 @@
-//! Loopback-only upload receiver ("drop bucket") for `ft drop <dir>`:
-//! token-gated POST/PUT of raw bodies (never overwriting) plus a public
-//! GET listing, confined to the canonicalised upload root.
-
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -1,5 +1,3 @@
-//! The `detail` command: show full information about one service.
-
 use anyhow::bail;
 
 use crate::error::Result;

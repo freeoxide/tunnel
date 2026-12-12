@@ -1,7 +1,3 @@
-//! The `doctor` command: read-only tunnel health diagnostics — `Registry::load`
-//! only (creates nothing), no signals, no child processes; remediation printed,
-//! never executed; exits 0 unless the state dir is unresolvable.
-
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::PROBE_TIMEOUT;

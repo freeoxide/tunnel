@@ -1,5 +1,3 @@
-//! The `open` command: open a service's public URL in the default browser.
-
 use anyhow::bail;
 
 use crate::cloudflared;

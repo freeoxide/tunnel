@@ -1,6 +1,3 @@
-//! State dir + derived paths (`$XDG_STATE_HOME/freeoxide/tunnel`). The suffix
-//! is hand-built: `directories` v6 ignores `organization` on Linux.
-
 use crate::error::Result;
 use anyhow::Context;
 use directories::BaseDirs;
@@ -13,7 +10,8 @@ pub struct StateDir {
 }
 
 impl StateDir {
-    /// Locate the state directory for Freeoxide Tunnel.
+    /// Locate the state directory for Freeoxide Tunnel (`directories` v6
+    /// ignores `organization` on Linux, so the suffix is hand-built).
     pub fn new() -> Result<Self> {
         let root = state_base()?.join("freeoxide").join("tunnel");
         Ok(Self { root })

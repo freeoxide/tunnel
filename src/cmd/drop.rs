@@ -1,7 +1,3 @@
-//! The DROP command: `ft drop <dir>` runs an ft-owned upload-receiver origin
-//! behind a Quick Tunnel. Sensitive directories are refused unconditionally,
-//! and one bucket has one owner (a second drop on it is refused).
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

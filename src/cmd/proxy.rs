@@ -1,6 +1,3 @@
-//! The PROXY command: attach a tunnel to a server the operator already runs —
-//! The CLI pre-flights the upstream so the failure is friendly, not a 502.
-
 use anyhow::ensure;
 
 use super::start;

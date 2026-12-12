@@ -1,7 +1,3 @@
-//! Static file server: a loopback-only HTTP directory server fronted by the
-//! cloudflared tunnel; index-less directories get an HTML listing
-//! ([`serve_or_list`], [`confine`]).
-
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::future::Future;

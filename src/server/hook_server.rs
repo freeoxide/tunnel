@@ -1,7 +1,3 @@
-//! Webhook receiver/inspector origin behind cloudflared: records every
-//! request (allowlisted headers, capped body) to a private JSON store,
-//! answers 200; `GET /__inspect`(/`.json`) renders newest-first, unrecorded.
-
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek, SeekFrom, Write};
@@ -205,6 +201,8 @@ impl HookLog {
                 }
             }
         };
+        // reverse() + stable sort_by_key breaks seq ties (saturating at
+        // u64::MAX) newest-last-written first.
         requests.reverse();
         requests.sort_by_key(|r| std::cmp::Reverse(r.seq));
         requests.truncate(keep);

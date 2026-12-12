@@ -6,6 +6,7 @@ use tokio::process::{Child, Command};
 
 /// Spawn the command child with `PORT=port`; on Unix it leads its own group
 /// ([`own_process_group`]) so [`shutdown_child_command`] takes the subtree down.
+/// Linux PDEATHSIG kills only this child on hard kill; grandchildren survive.
 pub(crate) fn spawn_command_child(
     command: &[std::ffi::OsString],
     port: u16,
@@ -24,11 +25,14 @@ pub(crate) fn spawn_command_child(
 
     #[cfg(unix)]
     unsafe {
+        // SAFETY: own_process_group only calls setpgid(0, 0) on its success path.
         cmd.pre_exec(own_process_group);
     }
 
     #[cfg(target_os = "linux")]
     unsafe {
+        // SAFETY: parent_death_signal only issues prctl/getppid and returns
+        // Err on failure, so exec is refused rather than spawned without it.
         cmd.pre_exec(parent_death_signal);
     }
 
@@ -94,11 +98,15 @@ pub(crate) async fn shutdown_child_command(
         return;
     };
     if monitor.is_finished() {
+        // Finished monitor: no SIGKILL escalation follows, so a grandchild
+        // that ignores SIGTERM and outlives a self-exited leader can survive.
         return;
     }
     #[cfg(unix)]
     {
         let group = Pid::from_raw(-(pid as i32));
+        // Accepted TOCTOU: the monitor may finish before this kill, freeing
+        // pid; reuse needs pid wrap plus a new leader with that pgid in-window.
         let _ = kill(group, Signal::SIGTERM);
         if tokio::time::timeout(CHILD_SHUTDOWN_GRACE, &mut *monitor)
             .await
@@ -318,6 +326,8 @@ mod windows_proc {
     }
 }
 
+// `terminate_child` stays private: its only caller is in this module, and an
+// unreferenced `pub use` warns on Windows (invisible to Linux gates).
 #[cfg(windows)]
 pub use windows_proc::{
     create_kill_on_close_job, pid_alive, pid_matches, process_exists, shutdown_process_group,

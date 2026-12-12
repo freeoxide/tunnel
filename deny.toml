@@ -27,4 +27,6 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# toride is the sole allow-git source; every toride dep must pin a `rev` —
+# a moving branch ref would defeat the unknown-git pin this admits.
 allow-git = ["https://github.com/freeoxide/toride"]
