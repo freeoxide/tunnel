@@ -18,6 +18,8 @@ mod cmd;
 mod config;
 #[path = "../src/error.rs"]
 mod error;
+#[path = "../src/frp.rs"]
+mod frp;
 #[path = "../src/fsutil.rs"]
 mod fsutil;
 #[path = "../src/model.rs"]

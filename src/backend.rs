@@ -236,10 +236,7 @@ impl ResolvedBackend {
                 cloudflared::ensure_installed()
             }
             ResolvedBackend::Sish(_) => crate::sish::ensure_installed(),
-            ResolvedBackend::Frp(_) => match toride_runner::discovery::find_binary("frpc") {
-                Ok(path) => Ok(path),
-                Err(_) => bail!("frpc was not found on PATH; install frp to use the frp backend"),
-            },
+            ResolvedBackend::Frp(_) => crate::frp::ensure_installed(),
         }
     }
 
@@ -260,7 +257,10 @@ impl ResolvedBackend {
                 Some(host) => crate::sish::observe_line(host, line),
                 None => LineVerdict::Ignore,
             },
-            ResolvedBackend::Frp(_) => LineVerdict::Ignore,
+            ResolvedBackend::Frp(_) => match self.public_url() {
+                Some(url) => crate::frp::observe_line(&url, line),
+                None => LineVerdict::Ignore,
+            },
         }
     }
 
@@ -323,7 +323,7 @@ impl ResolvedBackend {
                 })
             }
             ResolvedBackend::Sish(s) => crate::sish::spawn(s, spec),
-            other => bail!("backend '{}' is not yet implemented", other.kind().as_str()),
+            ResolvedBackend::Frp(f) => crate::frp::spawn(f, spec),
         }
     }
 }

@@ -5,6 +5,7 @@ mod cloudflared;
 mod cmd;
 mod config;
 mod error;
+mod frp;
 mod fsutil;
 mod model;
 mod name;

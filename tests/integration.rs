@@ -4551,3 +4551,156 @@ exec sleep 300
         "the sish origin must refuse after kill"
     );
 }
+
+#[test]
+fn frp_background_publishes_on_proxy_start_and_kill_removes_the_config() {
+    let dir = TempDir::new().unwrap();
+    let site = dir.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "frp e2e marker\n").unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(
+        &config_path,
+        "[profiles.frp-test]\nkind = \"frp\"\nserver_addr = \"frp.example.com\"\nserver_port = 7000\nmode = \"custom-domains\"\nhostname = \"app.example.com\"\ntoken_env = \"FT_FRP_TOKEN\"\ntls_enable = true\n",
+    )
+    .unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let captured_config = dir.path().join("frpc-captured.toml");
+    let captured_mode = dir.path().join("frpc-mode.txt");
+    let script = r#"#!/bin/sh
+if [ "$1" != "-c" ] || [ ! -f "$2" ]; then
+  echo "bad frpc argv: $@" >&2
+  exit 9
+fi
+perm=$(stat -c '%a' "$2" 2>/dev/null || stat -f '%Lp' "$2")
+printf '%s' "$perm" > __MODE__
+cp "$2" __CAPTURE__
+grep -q 'customDomains' "$2" || { echo "customDomains missing" >&2; exit 9; }
+grep -q 'token = "frp-e2e-secret"' "$2" || { echo "auth token missing" >&2; exit 9; }
+echo "[ft-1-frp-site] start proxy success"
+exec sleep 300
+"#
+    .replace("__MODE__", &captured_mode.to_string_lossy())
+    .replace("__CAPTURE__", &captured_config.to_string_lossy());
+    let fake_frpc = bin_dir.join("frpc");
+    fs::write(&fake_frpc, script).unwrap();
+    fs::set_permissions(&fake_frpc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = path_env_prepending(&bin_dir);
+    let config_arg = config_path.to_string_lossy().into_owned();
+    let site_arg = site.to_string_lossy().into_owned();
+    let port = dead_loopback_port();
+    let port_arg = port.to_string();
+    let argv: Vec<&str> = vec![
+        "--backend",
+        "frp",
+        "--profile",
+        "frp-test",
+        "--name",
+        "frp-site",
+        "--port",
+        &port_arg,
+        &site_arg,
+    ];
+    let (ok_start, out_start) = run_ft_with_env(
+        dir.path(),
+        &argv,
+        &[
+            ("PATH", &path_env),
+            ("FT_CONFIG", &config_arg),
+            ("FT_FRP_TOKEN", "frp-e2e-secret"),
+        ],
+    );
+    let registry_at_start = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_pid = service_pid_field(&registry_at_start, "frp-site", "worker_pid");
+    let tunnel_pid = service_pid_field(&registry_at_start, "frp-site", "tunnel_pid");
+    let worker_live_at_start = worker_pid > 1 && process_alive_zombie_aware(worker_pid);
+    let origin_accepts = wait_for_port_accept(port);
+    let frpc_config_path = dir
+        .path()
+        .join("freeoxide/tunnel/services/frp-site/frpc.toml");
+    let frpc_config_at_start = fs::read_to_string(&frpc_config_path).unwrap_or_default();
+    let frpc_config_mode = fs::read_to_string(&captured_mode).unwrap_or_default();
+    let captured_at_start = fs::read_to_string(&captured_config).unwrap_or_default();
+    let (ok_kill, out_kill) = run_ft(dir.path(), &["kill", "frp-site"]);
+    let registry_after_kill = fs::read_to_string(registry_path(dir.path())).unwrap_or_default();
+    let worker_dead_after_kill = worker_pid > 0 && wait_for_process_death(worker_pid);
+    let tunnel_dead_after_kill = tunnel_pid > 0 && wait_for_process_death(tunnel_pid);
+    let port_refused_after_kill = wait_for_port_refusal(port);
+    let config_removed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while frpc_config_path.exists() && std::time::Instant::now() < config_removed_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let frpc_config_removed = !frpc_config_path.exists();
+    assert!(ok_start, "frp background start must succeed: {out_start}");
+    assert!(
+        out_start.contains("Started frp-site")
+            && out_start.contains("Public:  https://app.example.com"),
+        "frp start must announce the custom-domain URL: {out_start}"
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "frp-site", "backend").as_deref(),
+        Some("frp")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "frp-site", "profile").as_deref(),
+        Some("frp-test")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "frp-site", "hostname").as_deref(),
+        Some("app.example.com")
+    );
+    assert_eq!(
+        service_str_field(&registry_at_start, "frp-site", "public_url").as_deref(),
+        Some("https://app.example.com")
+    );
+    assert!(
+        !registry_at_start.contains("frp-e2e-secret"),
+        "the frp token must never reach the registry: {registry_at_start}"
+    );
+    assert!(
+        frpc_config_at_start.contains("customDomains")
+            && frpc_config_at_start.contains("token = \"frp-e2e-secret\""),
+        "the generated frpc.toml must carry the domain and token: {frpc_config_at_start}"
+    );
+    assert!(
+        captured_at_start.contains("customDomains"),
+        "the fake frpc must have read the generated config: {captured_at_start}"
+    );
+    assert_eq!(
+        frpc_config_mode.trim(),
+        "600",
+        "the generated frpc.toml must be owner-only"
+    );
+    assert!(
+        worker_pid > 1 && tunnel_pid > 0,
+        "pids must be recorded: {registry_at_start}"
+    );
+    assert!(worker_live_at_start, "the frp worker must be live at start");
+    assert!(origin_accepts, "the frp origin must accept connections");
+    assert!(
+        ok_kill,
+        "`ft kill` must clean up the frp service: {out_kill}"
+    );
+    assert!(
+        !registry_after_kill.contains("frp-site"),
+        "kill must remove the frp entry: {registry_after_kill}"
+    );
+    assert!(
+        worker_dead_after_kill,
+        "the frp worker must be dead after kill"
+    );
+    assert!(
+        tunnel_dead_after_kill,
+        "the frp tunnel must be dead after kill"
+    );
+    assert!(
+        port_refused_after_kill,
+        "the frp origin must refuse after kill"
+    );
+    assert!(
+        frpc_config_removed,
+        "session shutdown must remove the generated frpc.toml"
+    );
+}
